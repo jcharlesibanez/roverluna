@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from .bodies import resolve_body
 from .physics import Sim, quat_rotate
 from .thermal import ALBEDO, CAVE_TEMP, EMISSIVITY, SIGMA
 
@@ -15,8 +16,9 @@ BROWNOUT_RATIO = 0.72
 
 
 class PowerSystem:
-    def __init__(self, sim: Sim, bounce_rays=6):
+    def __init__(self, sim: Sim, bounce_rays=6, body=None):
         self.sim, self.bounce = sim, bounce_rays
+        self.body = resolve_body(body) if body is not None else sim.body
         sp, dev = sim.scene.specs, sim.tdev
         col = lambda f: torch.tensor([float(f(s)) for s in sp], device=dev)
         self.capacity, self.hotel, self.lidar = col(lambda s: s.battery_wh), col(lambda s: s.hotel_w), col(lambda s: s.lidar_w)
@@ -39,7 +41,7 @@ class PowerSystem:
         self.brownout = torch.zeros(n, r, dtype=torch.bool, device=dev)
         self.sun = torch.zeros(n, 3, device=dev)
         self.sun[:, 2] = -1.0
-        self.flux = torch.full((n,), 1361.0, device=dev)
+        self.flux = torch.full((n,), float(self.body.solar_flux_w_m2), device=dev)
 
     def reset(self, envs, soc=1.0, temp=285.0):
         k = len(envs)
@@ -74,6 +76,22 @@ class PowerSystem:
         direct, diffuse = s.light(P.reshape(n, r * k, 3), N.reshape(n, r * k, 3), self.sun, self.flux,
                                   self.bounce, occlude=True, owner=self.p_owner)
         direct, diffuse = direct.view(n, r, k), diffuse.view(n, r, k)
+        g = s.ground(pos)
+        under_roof = g[..., 1] < 1e5
+        atm = self.body.atmosphere
+        th = self.body.thermal
+        trans = torch.ones((n,), device=self.wh.device)
+        sky_flux = torch.zeros((n,), device=self.wh.device)
+        if atm.optical_depth > 0.0:
+            sun_h = self.sun[:, 2].clamp(min=0.0)
+            sun_z = self.sun[:, 2].clamp(min=0.08)
+            trans = torch.exp(-atm.optical_depth / sun_z)
+            direct = direct * trans[:, None, None]
+            if atm.sky_diffuse_fraction > 0.0:
+                # Conserve horizontal top-of-atmosphere solar flux (flux * sin(el)) with dust/haze absorption.
+                sky_flux = self.flux * sun_h * (1.0 - trans) * atm.sky_diffuse_fraction * float(torch.exp(torch.tensor(-0.35 * atm.optical_depth)))
+                up_vf = (0.5 * (1.0 + N[..., 2])).clamp(0.0, 1.0)
+                diffuse = diffuse + sky_flux[:, None, None] * up_vf * (~under_roof).float()[..., None]
         eff = self.eff * (1 - 0.0025 * (self.temp - 300)).clamp(0.5, 1.2)
         self.solar_w = ((direct + diffuse) * self.p_area).sum(-1) * eff
         self.light = direct.amax(-1) + diffuse.amax(-1)
@@ -108,15 +126,27 @@ class PowerSystem:
         self.wh = torch.minimum((self.wh + net_batt * dt / 3600.0).clamp(min=0.0), self.capacity)
 
         lit = (direct.amax(-1) > 1.0).float()
-        sun_w = self.flux[:, None] * lit
-        g = s.ground(pos)
-        under_roof = g[..., 1] < 1e5
-        t_ground = torch.where(under_roof, CAVE_TEMP, ((1 - ALBEDO) * sun_w * self.sun[:, 2:3].clamp(min=0) / (EMISSIVITY * SIGMA) + SHADOW_TEMP**4) ** 0.25)
-        t_sky = torch.where(under_roof, CAVE_TEMP, SPACE)
+        sun_w = self.flux[:, None] * trans[:, None] * lit
+        sky_gnd = sky_flux[:, None] * (~under_roof).float()
+        t_ground = torch.where(
+            under_roof,
+            th.cave_temp_k,
+            ((1.0 - th.albedo) * (sun_w * self.sun[:, 2:3].clamp(min=0.0) + sky_gnd) / (th.emissivity * SIGMA) + th.shadow_temp_k**4) ** 0.25,
+        )
+        t_sky = torch.where(under_roof, th.cave_temp_k, atm.sky_temp_k)
         elec_heat = (base - 0.5 * lamp + heat) * alive if stowed is None else (torch.where(stowed, self.standby, self.hotel + self.lidar + 0.5 * lamp + tx) + heat) * alive
         mppt_heat = (1.0 - MPPT_EFF) * self.solar_w
         chg_heat = 0.0 if charge_heat_w is None else charge_heat_w
-        q_in = elec_heat + 0.35 * motor + p_int + mppt_heat + chg_heat + 0.2 * self.hull_area * sun_w + self.mli * (t_ground - self.temp)
+        if atm.convection_w_m2_k > 0.0:
+            t_atm = torch.where(
+                under_roof,
+                th.cave_temp_k,
+                torch.full_like(t_ground, atm.ambient_temp_k) if atm.ambient_temp_k > 0.0 else t_ground,
+            )
+            q_conv = atm.convection_w_m2_k * (self.hull_area * 3.0) * (t_atm - self.temp)
+        else:
+            q_conv = 0.0
+        q_in = elec_heat + 0.35 * motor + p_int + mppt_heat + chg_heat + 0.2 * self.hull_area * sun_w + self.mli * (t_ground - self.temp) + q_conv
         f_sky = torch.where(under_roof, 1.0, RAD_SKY_VF)
         f_gnd = torch.where(under_roof, 0.0, RAD_GND_VF)
         q_out = 0.85 * SIGMA * self.rad_area * (f_sky * (self.temp**4 - t_sky**4) + f_gnd * (self.temp**4 - t_ground**4))

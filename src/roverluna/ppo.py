@@ -149,13 +149,38 @@ def _init_policy(init, task, recurrent, dev):
 def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes=10.0, nenv=2048, n_maps=48, seed=0, init=None,
           horizon=24, epochs=4, batches=6, gamma=0.99, lam=0.95, lr=5e-4, target_kl=0.012, ent=0.002, start_level=0.25, log_every=10,
           shielded=0.0, max_steps=None, recurrent=False, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None,
-          hard_share=0.35, map_seed=None):
+          hard_share=0.35, map_seed=None, body=None):
     """Train until the time is up. Saves the policy and a JSONL log under `out`."""
+    from .bodies import resolve_body
+
+    bodies = [resolve_body(b) for b in body] if isinstance(body, (list, tuple)) else [resolve_body(body)]
+    if len(bodies) > 1:
+        # Multi-body domain training: cycle bodies cleanly in sequential stages sharing policy weights.
+        out_p = Path(out)
+        per_min = minutes / len(bodies)
+        per_steps = None if max_steps is None else max(1, max_steps // len(bodies))
+        cur_init, pi = init, None
+        for idx_b, b in enumerate(bodies):
+            stage_dir = out_p / f"stage-{idx_b}-{b.id}"
+            pi = train(
+                stage_dir, kinds=kinds, task=task, minutes=per_min, nenv=nenv, n_maps=n_maps, seed=seed + idx_b * 17,
+                init=cur_init, horizon=horizon, epochs=epochs, batches=batches, gamma=gamma, lam=lam, lr=lr,
+                target_kl=target_kl, ent=ent, start_level=start_level if idx_b == 0 else min(1.0, start_level + 0.25),
+                log_every=log_every, shielded=shielded, max_steps=per_steps, recurrent=recurrent,
+                waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
+                hard_bank=hard_bank, hard_share=hard_share,
+                map_seed=(None if map_seed is None else map_seed + idx_b * 100), body=b,
+            )
+            cur_init = stage_dir / "policy.pt"
+        save(pi, out_p / "policy.pt", bodies=[b.id for b in bodies], kinds=list(kinds), task=task, recurrent=pi.recurrent)
+        return pi
+
+    b = bodies[0]
     torch.manual_seed(seed)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     mseed = (10_000 + seed) if map_seed is None else map_seed
-    maps, diff = make_maps(list(kinds), n_maps, mseed)
+    maps, diff = make_maps(list(kinds), n_maps, mseed, body=b)
     extra_worlds = []
     bank_entries = []
     if hard_bank:
@@ -165,7 +190,7 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
             wkey = (case["terrain"], int(case["seed"]), round(float(case["difficulty"]), 2))
             if wkey not in seen_keys:
                 seen_keys[wkey] = len(maps) + len(extra_worlds)
-                extra_worlds.append(make_world(wkey[0], wkey[1], wkey[2]))
+                extra_worlds.append(make_world(wkey[0], wkey[1], wkey[2], body=b))
             bank_entries.append(dict(case, map_idx=seen_keys[wkey]))
         if extra_worlds:
             import numpy as np
@@ -174,7 +199,7 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
     env = RoverlingEnv(
         maps, diff, nenv, task, seed, episode_s=60 if task == "nav" else 100, shielded=shielded,
         waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
-        hard_bank=bank_entries or None, hard_share=hard_share,
+        hard_bank=bank_entries or None, hard_share=hard_share, body=b,
     )
     env.level = start_level
     env.reset()
@@ -191,7 +216,7 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
     log = open(out / "log.jsonl", "w")
     t0, it, total, stats, ema = time.time(), 0, 0, defaultdict(float), None
     config = dict(
-        kinds=list(kinds), task=task, seed=seed, nenv=nenv, n_maps=n_maps, map_seed=mseed, shielded=shielded,
+        body=b.id, kinds=list(kinds), task=task, seed=seed, nenv=nenv, n_maps=n_maps, map_seed=mseed, shielded=shielded,
         recurrent=pi.recurrent, waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
         hard_cases=len(bank_entries),
     )

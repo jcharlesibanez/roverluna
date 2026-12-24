@@ -177,7 +177,7 @@ class Scene:
     welds: np.ndarray | None = None
 
 
-def build_scene(rover=False, n_roverlings=1, timestep=0.004, scout=ROVERLING) -> Scene:
+def build_scene(rover=False, n_roverlings=1, timestep=0.004, scout=ROVERLING, gravity=1.62) -> Scene:
     if rover and n_roverlings > len(BAY):
         raise ValueError(f"the rover has {len(BAY)} roverling bays, got {n_roverlings} roverlings")
     if not rover and n_roverlings < 1:
@@ -210,7 +210,7 @@ def build_scene(rover=False, n_roverlings=1, timestep=0.004, scout=ROVERLING) ->
             act += f'<position name="bay{i}" joint="rover_bay{i}" kp="2500" kv="400" forcerange="-400 400"/>'
             eq += f'<weld name="weld{i}" body1="rover_bay{i}" body2="roverling{i}" solref="0.02 1"/>'
     xml = f'''<mujoco model="roverluna"><compiler angle="degree"/>
-    <option gravity="0 0 -1.62" timestep="{timestep}" integrator="implicitfast" iterations="8" ls_iterations="12"><flag contact="disable"/></option>
+    <option gravity="0 0 -{float(gravity):.6g}" timestep="{timestep}" integrator="implicitfast" iterations="8" ls_iterations="12"><flag contact="disable"/></option>
     <visual><global offwidth="1280" offheight="720"/><map znear="0.005" zfar="20"/><headlight ambient="0.05 0.05 0.05" diffuse="0 0 0" specular="0 0 0"/></visual>
     <default><geom contype="0" conaffinity="0"/></default>
     <asset><material name="wheel" rgba=".35 .35 .37 1"/><material name="tread" rgba=".55 .55 .58 1"/><material name="frame" rgba=".62 .62 .66 1"/>

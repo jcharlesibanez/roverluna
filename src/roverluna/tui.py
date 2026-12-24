@@ -17,9 +17,11 @@ from textual.widget import Widget
 from textual.widgets import Footer, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .bodies import BODIES, CelestialBody, available_body_names, custom_bodies_dir, resolve_body, save_body
 from .fleet import MAX_ROVERLINGS, MAX_ROVERS, SIZES, SUN_AZIMUTH, SUN_ELEVATION, Rover, Site, add_rover, next_color
 from .forms import TITLES, CommandScreen
-from .widgets import FAINT, INK, NIGHT, RED, SOFT, Choice, Column, MapView, Raster, Slider, bar, hexed, logo
+from .thermal import equilibrium_temp
+from .widgets import FAINT, INK, NIGHT, RED, SOFT, Choice, Column, MapView, Raster, Slider, TextLine, bar, hexed, logo
 
 SPEEDS = [1, 2, 4, 8]
 FRAME = 0.15  # s between pictures of a running survey
@@ -39,12 +41,330 @@ class Home(Screen):
         with Vertical(id="home"):
             yield Center(Static(logo(), id="logo"))
             yield Center(Static("r o v e r l u n a", id="title"))
-            yield Center(Menu(Option("Generate a world", id="world"), *(Option(text, id=name) for name, text in TITLES.items()), id="menu"))
+            yield Center(Menu(
+                Option("Generate a world", id="world"),
+                Option("Design a celestial body", id="designer"),
+                *(Option(text, id=name) for name, text in TITLES.items()),
+                id="menu",
+            ))
         yield Footer(show_command_palette=False)
 
     def on_option_list_option_selected(self, event):
         name = event.option.id
-        self.app.push_screen(WorldScreen() if name == "world" else CommandScreen(name))
+        if name == "world":
+            self.app.push_screen(WorldScreen())
+        elif name == "designer":
+            self.app.push_screen(BodyScreen())
+        else:
+            self.app.push_screen(CommandScreen(name))
+
+
+# --------------------------------------------------------------------------- celestial body designer
+
+
+BODY_PALETTES = {
+    "moon": ("Lunar Grey", (1.02, 0.99, 0.94), (1.28, 1.24, 1.18), (0.0, 0.0, 0.0), 0.0, True),
+    "mars": ("Martian Ochre", (1.32, 0.78, 0.52), (0.82, 0.62, 0.50), (0.72, 0.46, 0.30), 0.0022, True),
+    "mercury": ("Mercury Dark", (0.88, 0.85, 0.80), (1.08, 1.05, 1.00), (0.0, 0.0, 0.0), 0.0, True),
+    "europa": ("Europa Ice", (0.92, 0.96, 1.05), (1.05, 0.78, 0.65), (0.0, 0.0, 0.0), 0.0, False),
+    "titan": ("Titan Amber", (1.18, 0.82, 0.42), (0.92, 0.74, 0.54), (0.62, 0.36, 0.14), 0.007, False),
+    "earth": ("Earth Blue", (0.92, 0.84, 0.72), (0.72, 0.72, 0.74), (0.38, 0.60, 0.95), 0.0008, False),
+    "obsidian": ("Volcanic Basalt", (0.58, 0.54, 0.56), (0.85, 0.62, 0.55), (0.20, 0.08, 0.06), 0.001, True),
+}
+
+GRAVITY_STEPS = [0.1, 0.2, 0.28, 0.5, 0.8, 1.0, 1.32, 1.35, 1.62, 2.0, 2.5, 3.0, 3.7, 3.72, 4.5, 6.0, 8.0, 9.81, 12.0, 15.0, 20.0]
+FLUX_STEPS = [0, 15, 50, 100, 178, 300, 450, 590, 800, 1000, 1361, 2000, 3500, 6000, 9083, 14000]
+PRESSURE_KPA_STEPS = [0.0, 0.6, 1.0, 5.0, 20.0, 50.0, 101.3, 146.7, 300.0, 500.0]
+CONVECTION_STEPS = [0.0, 0.5, 0.85, 2.0, 5.0, 10.0, 16.0, 25.0, 40.0]
+TAU_STEPS = [0.0, 0.1, 0.22, 0.4, 0.8, 1.2, 1.8, 2.4, 3.5, 5.0]
+CAVE_TEMP_STEPS = [60, 80, 94, 105, 120, 140, 165, 190, 215, 230, 250, 270, 285, 310, 340, 380, 420]
+ALBEDO_PCT_STEPS = [5, 9, 12, 16, 20, 22, 25, 30, 40, 50, 67, 80, 90]
+FRICTION_STEPS = list(range(12, 55, 2))
+RF_PEN_STEPS = [0.5, 1.0, 1.2, 1.5, 2.0, 2.5, 4.0, 6.0, 10.0, 20.0]
+CRATER_PCT_STEPS = list(range(0, 201, 10))
+CAVE_WIDTH_PCT_STEPS = list(range(60, 151, 5))
+
+
+def _nearest(values, target):
+    return min(values, key=lambda v: (abs(v - target), v))
+
+
+def _palette_for(body: CelestialBody) -> str:
+    if body.id in BODY_PALETTES:
+        return body.id
+    rgb = np.array(body.appearance.surface_rgb, float)
+    sky = np.array(body.appearance.sky_rgb, float)
+    return min(
+        BODY_PALETTES,
+        key=lambda k: float(np.linalg.norm(rgb - np.array(BODY_PALETTES[k][1])) + np.linalg.norm(sky - np.array(BODY_PALETTES[k][3]))),
+    )
+
+
+def _body_globe(body: CelestialBody, width: int, height: int) -> np.ndarray:
+    """Render a shaded procedural planet globe with terminator, surface palette, and atmospheric limb glow."""
+    h = max(height // 2 * 2, 16)
+    w = max(width, 16)
+    y = np.linspace(-1.0, 1.0, h)[:, None]
+    x = np.linspace(-w / h, w / h, w)[None, :]
+    r2 = x * x + y * y
+    rad = 0.78
+    inside = r2 <= rad * rad
+    nx = np.where(inside, x / rad, 0.0)
+    ny = np.where(inside, -y / rad, 0.0)
+    nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0))
+
+    # Sunlit hemisphere with gentle limb darkening + subtle procedural terrain bands/craters.
+    sx, sy, sz = 0.62, 0.28, 0.73
+    ndotl = np.clip(nx * sx + ny * sy + nz * sz, 0.0, 1.0)
+    lon = np.arctan2(nx, nz)
+    lat = np.arcsin(np.clip(ny, -1.0, 1.0))
+    grain = (
+        0.5
+        + 0.22 * np.sin(5.0 * lon + 3.0 * lat) * np.cos(4.0 * lat - 2.0 * lon)
+        + 0.14 * np.sin(11.0 * lon - 7.0 * lat)
+        + 0.08 * np.cos(17.0 * lat + 9.0 * lon)
+    )
+    crater_amp = 0.08 + 0.14 * min(body.terrain.crater_density_scale, 2.0)
+    surf_rgb = np.array(body.appearance.surface_rgb, float)
+    surf_rgb = surf_rgb / max(surf_rgb.max(), 1e-3)
+    albedo_lift = 0.45 + 0.55 * min(body.thermal.albedo / 0.35, 1.0)
+    shade = (0.04 + 0.96 * (ndotl ** 0.82)) * albedo_lift * (1.0 + crater_amp * (grain - 0.5))
+    globe = np.clip(shade[..., None] * surf_rgb[None, None, :] * 235.0, 0.0, 255.0)
+
+    # Atmospheric limb scattering & sky backdrop when the body has an atmosphere.
+    sky_rgb = np.array(body.appearance.sky_rgb, float)
+    has_atm = (body.atmosphere.pressure_pa > 0.0) or (sky_rgb.sum() > 0.01)
+    bg = np.full((h, w, 3), np.array([12.0, 12.0, 16.0]))
+    if has_atm:
+        glow_col = sky_rgb / max(sky_rgb.max(), 1e-3) if sky_rgb.sum() > 0.01 else np.array([0.45, 0.65, 0.95])
+        dist = np.sqrt(np.maximum(r2, 1e-6))
+        halo = np.exp(-np.clip((dist - rad) / 0.10, 0.0, 8.0)) * (dist >= rad * 0.96) * (0.25 + 0.75 * np.clip((x * sx - y * sy) / rad + 0.4, 0.0, 1.0))
+        atm_strength = min(0.35 + 0.25 * body.atmosphere.optical_depth + (0.35 if body.atmosphere.pressure_pa > 1000 else 0.0), 0.95)
+        bg = np.clip(bg + halo[..., None] * glow_col[None, None, :] * 195.0 * atm_strength, 0.0, 255.0)
+        rim = np.power(1.0 - nz, 2.5) * (0.15 + 0.85 * ndotl) * atm_strength * 0.55
+        globe = np.clip(globe * (1.0 - rim[..., None]) + glow_col[None, None, :] * 230.0 * rim[..., None], 0.0, 255.0)
+
+    img = np.where(inside[..., None], globe, bg)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+class BodyScreen(Screen):
+    """Interactive celestial body designer: start from any preset, tune physics/atmosphere/visuals, save or explore."""
+
+    BINDINGS = [
+        Binding("up", "app.focus_previous", "Move", key_display="↑↓"),
+        Binding("down", "app.focus_next", show=False),
+        Binding("s", "save", "Save JSON"),
+        Binding("enter", "use", "Use & generate world", priority=True),
+        Binding("r", "reset_preset", "Reset preset"),
+        Binding("escape", "app.pop_screen", "Back"),
+    ]
+
+    def __init__(self, initial_body: CelestialBody | str | None = None, on_apply=None):
+        super().__init__()
+        self.base_body = resolve_body(initial_body)
+        self.on_apply = on_apply
+        self._syncing = False
+
+    def _preset_options(self) -> dict[str, str]:
+        opts = {}
+        for k in available_body_names():
+            try:
+                opts[k] = resolve_body(k).name
+            except Exception:
+                continue
+        if self.base_body.id not in opts:
+            opts[self.base_body.id] = self.base_body.name
+        return opts
+
+    def compose(self) -> ComposeResult:
+        b = self.base_body
+        preset_opts = self._preset_options()
+        pal_opts = {k: v[0] for k, v in BODY_PALETTES.items()}
+        with Horizontal():
+            with Column(classes="side", id="body-controls"):
+                yield Static("Celestial body", classes="heading")
+                yield Choice("Preset", preset_opts, b.id, compact=True, id="preset")
+                yield TextLine("Body ID", b.id, "custom-world", id="body-id")
+                yield TextLine("Name", b.name, "Custom World", id="body-name")
+                yield Slider("Gravity", "m/s²", GRAVITY_STEPS, _nearest(GRAVITY_STEPS, b.gravity_m_s2),
+                             lambda v: "Micro/low-g" if v < 0.8 else "Lunar-class" if v < 2.2 else "Mars/Mercury-class" if v < 5.5 else "High gravity", id="gravity")
+                yield Slider("Solar flux", "W/m²", FLUX_STEPS, _nearest(FLUX_STEPS, b.solar_flux_w_m2),
+                             lambda v: "Outer system / dark" if v < 100 else "Mars-like" if v < 900 else "Earth/Moon" if v < 2500 else "Inner system scorching", id="flux")
+                yield Slider("Atmosphere", "kPa", PRESSURE_KPA_STEPS, _nearest(PRESSURE_KPA_STEPS, b.atmosphere.pressure_pa / 1000.0),
+                             lambda v: "Vacuum" if v == 0 else "Thin CO2" if v < 5 else "Dense air / haze", id="pressure")
+                yield Slider("Convection", "W/m²K", CONVECTION_STEPS, _nearest(CONVECTION_STEPS, b.atmosphere.convection_w_m2_k),
+                             lambda v: "Radiative only" if v == 0 else "Mild gas cooling" if v < 3 else "Strong convective cooling", id="convection")
+                yield Slider("Optical depth", "τ", TAU_STEPS, _nearest(TAU_STEPS, b.atmosphere.optical_depth),
+                             lambda v: "Clear vacuum" if v == 0 else "Light dust/air" if v < 1.0 else "Dust storm / thick haze", id="tau")
+                yield Slider("Cave temp", "K", CAVE_TEMP_STEPS, _nearest(CAVE_TEMP_STEPS, b.thermal.cave_temp_k),
+                             lambda v: f"{v - 273:+.0f} °C deep underground", id="cave-temp")
+                yield Slider("Albedo", "%", ALBEDO_PCT_STEPS, _nearest(ALBEDO_PCT_STEPS, round(100 * b.thermal.albedo)),
+                             lambda v: "Dark basalt" if v < 15 else "Regolith / dust" if v < 40 else "Bright ice", id="albedo")
+                yield Slider("Soil friction", "°", FRICTION_STEPS, _nearest(FRICTION_STEPS, round(b.soil.friction_deg)),
+                             lambda v: "Slippery ice/frost" if v < 24 else "Loose regolith" if v < 34 else "High traction", id="friction")
+                yield Slider("RF rock pen.", "m", RF_PEN_STEPS, _nearest(RF_PEN_STEPS, b.terrain.rf_rock_penetration_m),
+                             lambda v: "Dense iron basalt" if v < 1.4 else "Standard rock" if v < 3.0 else "RF-clear ice/crust", id="rf-rock")
+                yield Slider("Crater density", "%", CRATER_PCT_STEPS, _nearest(CRATER_PCT_STEPS, round(100 * b.terrain.crater_density_scale)),
+                             lambda v: "Eroded / smooth" if v < 40 else "Moderate craters" if v < 110 else "Heavily cratered", id="craters")
+                yield Slider("Cave width", "%", CAVE_WIDTH_PCT_STEPS, _nearest(CAVE_WIDTH_PCT_STEPS, round(100 * b.terrain.cave_width_scale)),
+                             lambda v: "Tight passages" if v < 85 else "Standard lava tube" if v <= 105 else "Wide low-g cavern", id="cave-width")
+                yield Choice("Appearance", pal_opts, _palette_for(b), compact=True, id="palette")
+                yield Static(id="error")
+            with Vertical(id="body-preview"):
+                yield Static("Environment preview", classes="heading")
+                yield Raster(id="globe")
+                yield Static(id="body-facts")
+        yield Footer(show_command_palette=False)
+
+    def on_mount(self):
+        self.query_one("#preset").focus()
+        self._refresh_preview()
+
+    def on_resize(self):
+        self._refresh_preview()
+
+    def _load_into_controls(self, b: CelestialBody):
+        self._syncing = True
+        try:
+            self.base_body = b
+            self.query_one("#body-id", TextLine).value = b.id
+            self.query_one("#body-name", TextLine).value = b.name
+            self.query_one("#gravity", Slider).value = _nearest(GRAVITY_STEPS, b.gravity_m_s2)
+            self.query_one("#flux", Slider).value = _nearest(FLUX_STEPS, b.solar_flux_w_m2)
+            self.query_one("#pressure", Slider).value = _nearest(PRESSURE_KPA_STEPS, b.atmosphere.pressure_pa / 1000.0)
+            self.query_one("#convection", Slider).value = _nearest(CONVECTION_STEPS, b.atmosphere.convection_w_m2_k)
+            self.query_one("#tau", Slider).value = _nearest(TAU_STEPS, b.atmosphere.optical_depth)
+            self.query_one("#cave-temp", Slider).value = _nearest(CAVE_TEMP_STEPS, b.thermal.cave_temp_k)
+            self.query_one("#albedo", Slider).value = _nearest(ALBEDO_PCT_STEPS, round(100 * b.thermal.albedo))
+            self.query_one("#friction", Slider).value = _nearest(FRICTION_STEPS, round(b.soil.friction_deg))
+            self.query_one("#rf-rock", Slider).value = _nearest(RF_PEN_STEPS, b.terrain.rf_rock_penetration_m)
+            self.query_one("#craters", Slider).value = _nearest(CRATER_PCT_STEPS, round(100 * b.terrain.crater_density_scale))
+            self.query_one("#cave-width", Slider).value = _nearest(CAVE_WIDTH_PCT_STEPS, round(100 * b.terrain.cave_width_scale))
+            self.query_one("#palette", Choice).value = _palette_for(b)
+        finally:
+            self._syncing = False
+        self._refresh_preview()
+
+    def current_body(self) -> CelestialBody:
+        """Assemble and validate a CelestialBody from the current TUI controls."""
+        for s in self.query(Slider):
+            s.commit()
+        raw_id = self.query_one("#body-id", TextLine).value.strip().lower().replace(" ", "-")
+        body_id = raw_id or "custom-body"
+        name = self.query_one("#body-name", TextLine).value.strip() or body_id.replace("-", " ").title()
+        g = float(self.query_one("#gravity", Slider).value)
+        flux = float(self.query_one("#flux", Slider).value)
+        pressure_pa = float(self.query_one("#pressure", Slider).value) * 1000.0
+        conv = float(self.query_one("#convection", Slider).value)
+        tau = float(self.query_one("#tau", Slider).value)
+        cave_temp = float(self.query_one("#cave-temp", Slider).value)
+        albedo = float(self.query_one("#albedo", Slider).value) / 100.0
+        friction = float(self.query_one("#friction", Slider).value)
+        rf_pen = float(self.query_one("#rf-rock", Slider).value)
+        craters = float(self.query_one("#craters", Slider).value) / 100.0
+        cave_w = float(self.query_one("#cave-width", Slider).value) / 100.0
+        pal_key = self.query_one("#palette", Choice).value
+        _, surf_rgb, rock_rgb, sky_rgb, haze, brdf = BODY_PALETTES[pal_key]
+        # Scale diffuse skylight & haze naturally when optical depth increases on custom atmospheric worlds.
+        sky_diff = min(0.85, 0.25 * tau) if tau > 0.0 else 0.0
+        if tau > 0.0 and self.base_body.atmosphere.optical_depth > 0.0 and abs(tau - self.base_body.atmosphere.optical_depth) < 0.05:
+            sky_diff = self.base_body.atmosphere.sky_diffuse_fraction
+        haze_eff = haze if tau <= 0.4 else max(haze, min(0.025, 0.004 * tau))
+        sky_temp = self.base_body.atmosphere.sky_temp_k if (pressure_pa > 0.0 and self.base_body.atmosphere.pressure_pa > 0.0) else (max(50.0, cave_temp - 20.0) if pressure_pa > 0.0 else 3.0)
+        amb_temp = cave_temp if pressure_pa > 0.0 else 0.0
+        return self.base_body.with_overrides(
+            id=body_id,
+            name=name,
+            gravity_m_s2=g,
+            solar_flux_w_m2=flux,
+            soil={"friction_deg": friction},
+            atmosphere={
+                "pressure_pa": pressure_pa,
+                "ambient_temp_k": amb_temp,
+                "convection_w_m2_k": conv,
+                "optical_depth": tau,
+                "sky_diffuse_fraction": sky_diff,
+                "sky_temp_k": sky_temp,
+            },
+            thermal={"albedo": albedo, "cave_temp_k": cave_temp},
+            terrain={"crater_density_scale": craters, "cave_width_scale": cave_w, "rf_rock_penetration_m": rf_pen},
+            appearance={"surface_rgb": surf_rgb, "rock_rgb": rock_rgb, "sky_rgb": sky_rgb, "haze_density": haze_eff, "regolith_brdf": brdf},
+        )
+
+    def _refresh_preview(self):
+        err = self.query_one("#error", Static)
+        try:
+            b = self.current_body()
+            err.update("")
+        except ValueError as exc:
+            err.update(str(exc))
+            return
+        globe = self.query_one("#globe", Raster)
+        w, h = max(globe.size.width, 32), max(2 * globe.size.height, 24)
+        globe.put(_body_globe(b, min(w, 64), min(h, 40)))
+        weight_n = 8.33 * b.gravity_m_s2
+        eff_flux = b.solar_flux_w_m2 * float(np.exp(-b.atmosphere.optical_depth))
+        t_sun = float(equilibrium_temp(eff_flux, body=b))
+        max_solar_w = eff_flux * 0.12 * 0.29 * 0.92
+        atm_txt = "Vacuum" if b.atmosphere.pressure_pa == 0 else f"{b.atmosphere.pressure_pa / 1000.0:.2f} kPa (h={b.atmosphere.convection_w_m2_k:.2g})"
+        rows = [
+            ("Body", f"{b.name} ({b.id})"),
+            ("Gravity", f"{b.gravity_m_s2:.2f} m/s²  (scout {weight_n:.1f} N / 100 N max thrust)"),
+            ("Sunlit flux", f"{b.solar_flux_w_m2:.0f} W/m²  (ground {eff_flux:.0f} W/m², ~{max_solar_w:.1f} W panel)"),
+            ("Atmosphere", f"{atm_txt}  τ={b.atmosphere.optical_depth:.2f}"),
+            ("Temperatures", f"Sunlit {t_sun:.0f} K  ·  Cave {b.thermal.cave_temp_k:.0f} K  ·  Sky {b.atmosphere.sky_temp_k:.0f} K"),
+            ("Subsurface", f"RF pen {b.terrain.rf_rock_penetration_m:.1f} m  ·  Soil φ={b.soil.friction_deg:.0f}°  ·  Tube {100*b.terrain.cave_width_scale:.0f}%"),
+            ("Save path", str(custom_bodies_dir() / f"{b.id}.json")),
+        ]
+        self.query_one("#body-facts", Static).update(
+            Text("\n").join(Text.assemble((f"{k:<15}", SOFT), (v, INK)) for k, v in rows)
+        )
+
+    def on_choice_changed(self, event):
+        if self._syncing:
+            return
+        if event.control.id == "preset":
+            self._load_into_controls(resolve_body(event.control.value))
+        else:
+            self._refresh_preview()
+
+    def on_slider_changed(self, _event):
+        if not self._syncing:
+            self._refresh_preview()
+
+    def on_text_line_changed(self, _event):
+        if not self._syncing:
+            self._refresh_preview()
+
+    def action_reset_preset(self):
+        preset = self.query_one("#preset", Choice).value
+        self._load_into_controls(resolve_body(preset))
+
+    def action_save(self):
+        try:
+            b = self.current_body()
+            if b.id in BODIES:
+                b = b.with_overrides(id=f"custom-{b.id}")
+                self.query_one("#body-id", TextLine).value = b.id
+            path = save_body(b, custom_bodies_dir() / f"{b.id}.json")
+        except (ValueError, OSError) as exc:
+            self.query_one("#error", Static).update(str(exc))
+            return
+        self.notify(f"Saved {b.name} to {path}")
+        self._refresh_preview()
+
+    def action_use(self):
+        try:
+            b = self.current_body()
+        except ValueError as exc:
+            self.query_one("#error", Static).update(str(exc))
+            return
+        if self.on_apply is not None:
+            self.on_apply(b)
+            self.app.pop_screen()
+        else:
+            self.app.push_screen(WorldScreen(initial_body=b))
 
 
 # --------------------------------------------------------------------------- world
@@ -63,14 +383,30 @@ class WorldScreen(Screen):
     """Starts with all that the generator can do: the largest map, with a lava tube under it."""
 
     BINDINGS = [Binding("up", "app.focus_previous", "Move", key_display="↑↓"), Binding("down", "app.focus_next", show=False),
-                Binding("enter", "accept", "Place rovers", priority=True), Binding("r", "reroll", "Different world"), Binding("v", "look", "See it in 3D"),
+                Binding("enter", "accept", "Place rovers", priority=True), Binding("b", "design_body", "Body designer"),
+                Binding("r", "reroll", "Different world"), Binding("v", "look", "See it in 3D"),
                 Binding("u", "under", "Hide cave"), Binding("w", "command('watch')", "Watch"), Binding("d", "command('drive')", "Drive"),
                 Binding("f", "command('mission')", "Film"), Binding("escape", "app.pop_screen", "Back")]
 
-    def __init__(self):
+    def __init__(self, initial_body: CelestialBody | str | None = None):
         super().__init__()
+        self.body = resolve_body(initial_body)
+        self._custom_bodies: dict[str, CelestialBody] = {}
+        if self.body.id not in BODIES:
+            self._custom_bodies[self.body.id] = self.body
         self.seed, self.site = int(np.random.default_rng().integers(1_000_000)), None
         self.busy = False
+
+    def _body_options(self) -> dict[str, str]:
+        opts = {}
+        for k in available_body_names():
+            try:
+                opts[k] = resolve_body(k).name
+            except Exception:
+                continue
+        for k, b in self._custom_bodies.items():
+            opts[k] = b.name
+        return opts
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -80,6 +416,7 @@ class WorldScreen(Screen):
                 yield Slider("Noise", "%", range(0, 101, 5), 50, noise_hint, id="noise")
                 yield Choice("Ground", {"surface": "Generated", "lola": "NASA south pole"}, "surface", id="ground")
                 yield Choice("Lava tube", {True: "Yes", False: "No"}, True, id="cave")
+                yield Choice("Body", self._body_options(), self.body.id, compact=True, id="body")
                 yield Static(id="facts")
                 yield Static(id="error")
             yield MapView()
@@ -92,12 +429,25 @@ class WorldScreen(Screen):
     def on_slider_changed(self, _event):
         self.build()
 
-    def on_choice_changed(self, _event):
+    def on_choice_changed(self, event):
+        if event.control.id == "body":
+            key = event.control.value
+            self.body = self._custom_bodies[key] if key in self._custom_bodies else resolve_body(key)
         self.build()
 
     def action_reroll(self):
         self.seed = int(np.random.default_rng().integers(1_000_000))
         self.build()
+
+    def action_design_body(self):
+        def apply_custom(b: CelestialBody):
+            self.body = b
+            self._custom_bodies[b.id] = b
+            picker = self.query_one("#body", Choice)
+            picker.set_options(self._body_options(), b.id)
+            self.build()
+
+        self.app.push_screen(BodyScreen(initial_body=self.body, on_apply=apply_custom))
 
     def _wanted(self):
         """What Site needs to make the world that is set."""
@@ -105,15 +455,18 @@ class WorldScreen(Screen):
         kind = {("surface", True): "cave", ("lola", True): "lola-cave"}.get((ground, cave), ground)
         return self.query_one("#size", Slider).value, self.query_one("#noise", Slider).value / 100, self.seed, kind
 
+    def _full_wanted(self):
+        return (*self._wanted(), self.body)
+
     def build(self):
         """Make the world in the background. A large one takes seconds, so only the latest request is worth making."""
-        if self.site and self._made(self.site) != self._wanted():
+        if self.site and (self._made(self.site) != self._wanted() or self.site.body != self.body):
             self.site = None
         if self.busy:
             return
         self.busy = True
         self.query_one("#error", Static).update(Text("Generating...", style=SOFT))
-        self._build(self._wanted())
+        self._build(self._full_wanted())
 
     @staticmethod
     def _made(site):
@@ -134,7 +487,7 @@ class WorldScreen(Screen):
         self.busy = False
         if not self.is_attached:
             return
-        if want != self._wanted():
+        if want != self._full_wanted():
             self.build()  # The sliders have moved on.
             return
         self.site = site
@@ -144,7 +497,12 @@ class WorldScreen(Screen):
             self.query_one(MapView).say("No world")
             return
         self.query_one(MapView).show(site)
-        rows = [("Height range", f"{site.relief:.1f} m"), ("Drivable", f"{100 * site.drivable:.0f}%")]
+        b = site.body
+        rows = [
+            ("Body", f"{b.name} ({b.gravity_m_s2:.2f} m/s²)"),
+            ("Height range", f"{site.relief:.1f} m"),
+            ("Drivable", f"{100 * site.drivable:.0f}%"),
+        ]
         if site.tube_area:
             rows.append(("Lava tube", f"{site.tube_area:,.0f} m²"))
         if "lola" in site.kind:
@@ -155,7 +513,7 @@ class WorldScreen(Screen):
     def _ready(self):
         for s in self.query(Slider):
             s.commit()
-        if self.site is None or self._made(self.site) != self._wanted():
+        if self.site is None or self._made(self.site) != self._wanted() or self.site.body != self.body:
             if not self.query_one("#error", Static).content or self.busy:
                 self.notify("The world is still being made.")
             return False
@@ -176,7 +534,10 @@ class WorldScreen(Screen):
         """Open the form of another command, filled in with this world."""
         if self._ready():
             s = self.site
-            self.app.push_screen(CommandScreen(name, dict(terrain=s.kind, seed=s.world_seed, difficulty=s.noise, size=s.size)))
+            body_arg = s.body.id
+            if s.body.id not in BODIES and not (custom_bodies_dir() / f"{s.body.id}.json").exists():
+                body_arg = str(save_body(s.body, custom_bodies_dir() / f"{s.body.id}.json"))
+            self.app.push_screen(CommandScreen(name, dict(body=body_arg, terrain=s.kind, seed=s.world_seed, difficulty=s.noise, size=s.size)))
 
 
 # --------------------------------------------------------------------------- look
@@ -268,7 +629,7 @@ class LookScreen(Screen):
             from .sun import direction
 
             with self.app.gpu:
-                renderer = Renderer([], self.site.world)
+                renderer = Renderer([], self.site.world, body=getattr(self.site, "body", None))
             while not self.stop.is_set():
                 self.dirty.wait()
                 self.dirty.clear()
@@ -689,6 +1050,10 @@ class RoverLuna(App):
     .heading {{ text-style: bold; color: {INK}; margin-bottom: 1; }}
     MapView {{ margin: 1 2 1 0; }}
     Choice {{ margin-bottom: 1; }}
+    TextLine {{ margin-bottom: 1; }}
+    #body-preview {{ padding: 1 2; width: 1fr; }}
+    #globe {{ height: 1fr; min-height: 12; }}
+    #body-facts {{ height: auto; margin-top: 1; }}
     #solid {{ display: none; margin: 1 2 1 0; }}
     #caption {{ padding: 0 2; height: 1; }}
     #form {{ padding: 1 3; }}

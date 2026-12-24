@@ -31,9 +31,12 @@ MAX_ACCEL, MAX_BRAKE = 0.3, 1.25  # m/s^2
 class SafetyShield:
     terrain_risk = False
 
-    def __init__(self, shape, dirs, sensor, dt, device=None, ride_height=0.17):
+    def __init__(self, shape, dirs, sensor, dt, device=None, ride_height=0.17, gravity=1.62):
         z = lambda *s: torch.zeros(*shape, *s, device=device)
         self.dirs, self.sensor, self.dt, self.ride = dirs, sensor, dt, ride_height
+        g_scale = min(max(float(gravity) / 1.62, 0.25), 2.0)
+        self.max_accel = MAX_ACCEL * g_scale
+        self.max_brake = MAX_BRAKE * g_scale
         self.stuck_time, self.backoff, self.held, self.escape = z(), z(), z(), z()
         self.anchor = z(2)
         self.speed = z()  # last speed sent
@@ -125,7 +128,7 @@ class SafetyShield:
         safe_v = torch.where(turning, torch.where(can_back & (self.escape > 3.0), -0.10, 0.0), safe_v)
         safe_w = torch.where(turning, 0.9 * self.turn, safe_w)
         # Gentle speed changes: always when speeding up, and when braking with the nose up.
-        up_step, down_step = MAX_ACCEL * self.dt, torch.where(pitched, MAX_ACCEL, MAX_BRAKE) * self.dt
+        up_step, down_step = self.max_accel * self.dt, torch.where(pitched, self.max_accel, self.max_brake) * self.dt
         ahead = self.speed >= 0
         lo = torch.where(ahead, self.speed - down_step, self.speed - up_step)
         hi = torch.where(ahead, self.speed + up_step, self.speed + down_step)

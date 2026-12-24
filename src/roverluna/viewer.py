@@ -30,8 +30,12 @@ def _sheet(z, keep, res, step=2, down=False):
     return v, (f[:, ::-1] if down else f).astype(np.int32)
 
 
-def view_model(scene, world: World, sun):
+def view_model(scene, world: World, sun, body=None):
     """The scene's model plus terrain meshes and a Sun, for MuJoCo's own renderer."""
+    from .bodies import resolve_body
+
+    b = resolve_body(body if body is not None else getattr(world, "body_id", "moon"))
+    rgb = np.clip(np.array(b.appearance.surface_rgb, float) * 0.92, 0.15, 1.0)
     spec = mujoco.MjSpec.from_string(_scene_xml(scene))
     tube = (world.C - world.F > 0.05) & (world.hole < 0.5)
     hole = world.hole > 0.5
@@ -50,7 +54,7 @@ def view_model(scene, world: World, sun):
         g = spec.worldbody.add_geom()
         g.name, g.type, g.meshname = name, mujoco.mjtGeom.mjGEOM_MESH, name
         g.contype = g.conaffinity = 0
-        g.rgba = [0.95, 0.94, 0.91, 1] if name != "roof" else [0.7, 0.7, 0.73, 1]
+        g.rgba = [*rgb.tolist(), 1] if name != "roof" else [*(rgb * 0.74).tolist(), 1]
     light = spec.worldbody.add_light()
     light.type = mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
     light.dir, light.pos, light.diffuse, light.specular, light.castshadow = -np.asarray(sun, float), [0, 0, 60], [1.0, 1.0, 0.97], [0, 0, 0], True
@@ -68,12 +72,15 @@ def _scene_xml(scene):
         return open(path).read()
 
 
-def drive(world: World, start, rover=False, sun=(0.8, 0.3, 0.4), max_seconds=None):
+def drive(world: World, start, rover=False, sun=(0.8, 0.3, 0.4), max_seconds=None, body=None):
     """Open a window and drive with the arrow keys."""
     import mujoco.viewer
 
-    scene = build_scene(rover, 0 if rover else 1)
-    sim = Sim(scene, [world], 1)
+    from .bodies import resolve_body
+
+    b = resolve_body(body if body is not None else getattr(world, "body_id", "moon"))
+    scene = build_scene(rover, 0 if rover else 1, gravity=b.gravity_m_s2)
+    sim = Sim(scene, [world], 1, body=b)
     pose = torch.as_tensor(np.asarray(start, np.float32)).reshape(1, 3)
     sim.reset([0], [0], pose)
     spec = scene.specs[0]
@@ -94,7 +101,7 @@ def drive(world: World, start, rover=False, sun=(0.8, 0.3, 0.4), max_seconds=Non
             cmd[:] = 0
             sim.reset([0], [0], pose)
 
-    model = view_model(scene, world, sun)
+    model = view_model(scene, world, sun, body=b)
     data = mujoco.MjData(model)
     print(HELP, flush=True)
     t0 = time.time()

@@ -198,7 +198,9 @@ def enter(t: Terrain, o: wp.vec3, d: wp.vec3) -> float:
 
 @wp.kernel
 def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, up: wp.vec3, fwd: wp.vec3, w: int, h: int, tanf: float,
-                  sun: wp.vec3, flux: float, spp: int, seed: int, out: wp.array2d(dtype=wp.vec3), depth: wp.array2d(dtype=wp.float32),
+                  sun: wp.vec3, flux: float, albedo: float, surface_rgb: wp.vec3, rock_rgb: wp.vec3, sky_rgb: wp.vec3,
+                  sky_ambient: float, haze_density: float, regolith_brdf: int, spp: int, seed: int,
+                  out: wp.array2d(dtype=wp.vec3), depth: wp.array2d(dtype=wp.float32),
                   tint: wp.array2d(dtype=wp.vec3), bounce: wp.array2d(dtype=wp.float32)):
     """Direct light goes to `out`. Reflected light is noisy, so it goes to `bounce`, to be smoothed and multiplied by `tint`."""
     y, x = wp.tid()
@@ -206,6 +208,8 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
     total = wp.vec3(0.0, 0.0, 0.0)
     tints = wp.vec3(0.0, 0.0, 0.0)
     soft = float(0.0)
+    has_sky = (sky_rgb[0] + sky_rgb[1] + sky_rgb[2]) > 0.0
+    sky_scale = flux * 0.045 * wp.max(sun[2] + 0.15, 0.05)
     for _s in range(spp):
         u = (2.0 * (float(x) + wp.randf(rng)) / float(w) - 1.0) * tanf * float(w) / float(h)
         v = (1.0 - 2.0 * (float(y) + wp.randf(rng)) / float(h)) * tanf
@@ -222,9 +226,11 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
             depth[y, x] = wp.min(hr[0], 1.0e6)
         color = wp.vec3(0.0, 0.0, 0.0)
         reg = int(0)
+        hit_d = float(0.0)
         if hr[1] >= 0.0:
             g = int(hr[1])
-            p = eye + d * hr[0]
+            hit_d = hr[0]
+            p = eye + d * hit_d
             n = geom_normal(b, g, eye, d)
             col = b.color[g]
             if col[3] > 0.0:
@@ -232,7 +238,8 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
                 continue
             color = wp.vec3(col[0], col[1], col[2])
         elif th > 0.0:
-            reg = 1
+            reg = regolith_brdf
+            hit_d = th
             p = eye + d * th
             n = surface_normal(t, m, p)
             # Grains and small stones that the height map cannot hold.
@@ -242,12 +249,16 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
             fade = wp.exp(-th / 14.0)
             bump = wp.vec3(wp.noise(st, p * 22.0 + wp.vec3(9.0, 0.0, 0.0)), wp.noise(st, p * 22.0 + wp.vec3(0.0, 7.0, 0.0)), 0.0)
             n = wp.normalize(n + bump * (0.28 * fade))
-            tone = 0.12 * (1.0 + 0.16 * f1 + 0.22 * f2 * fade)
+            tone = albedo * (1.0 + 0.16 * f1 + 0.22 * f2 * fade)
             rock = ground(t, m, p)[2]
             if rock > 0.5:
-                tone = tone * 1.25
-            color = wp.vec3(tone * 1.02, tone * 0.99, tone * 0.94)
+                color = wp.vec3(tone * rock_rgb[0], tone * rock_rgb[1], tone * rock_rgb[2])
+            else:
+                color = wp.vec3(tone * surface_rgb[0], tone * surface_rgb[1], tone * surface_rgb[2])
         else:
+            if has_sky:
+                grad = 1.0 - 0.35 * wp.clamp(d[2], 0.0, 1.0)
+                total += sky_rgb * (sky_scale * grad)
             continue
         light = shade(t, b, m, p, n, -d, reg, sun, flux, rng, 2)
         # One bounce of reflected light.
@@ -256,8 +267,17 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
         if bh > 0.0:
             bp = p + n * 0.012 + bd * bh
             bn = surface_normal(t, m, bp)
-            soft += 0.12 * shade(t, b, m, bp, bn, -bd, 0, sun, flux, rng, 1)
-        total += color * light
+            soft += albedo * shade(t, b, m, bp, bn, -bd, 0, sun, flux, rng, 1)
+        sample = color * light
+        if (sky_ambient > 0.0 or haze_density > 0.0) and ground(t, m, p)[1] > 1.0e5:
+            if sky_ambient > 0.0:
+                up_f = wp.clamp(0.5 * (1.0 + n[2]), 0.0, 1.0)
+                sample += wp.cw_mul(color, sky_rgb) * (sky_ambient * up_f)
+            if haze_density > 0.0 and has_sky:
+                fog = 1.0 - wp.exp(-haze_density * hit_d)
+                haze_col = sky_rgb * (sky_scale * 0.9)
+                sample = sample * (1.0 - fog) + haze_col * fog
+        total += sample
         tints += color
     out[y, x] = total / float(spp)
     tint[y, x] = tints / float(spp)
@@ -341,8 +361,11 @@ class _Actors:
 class Renderer:
     """Pictures of one world with the robots of one scene, of a list of scenes, or of none (an empty list)."""
 
-    def __init__(self, scene, world, device=None, terrain=None, paint=None):
+    def __init__(self, scene, world, device=None, terrain=None, paint=None, body=None):
+        from .bodies import resolve_body
+
         self.world = world
+        self.body = resolve_body(body if body is not None else getattr(world, "body_id", "moon"))
         self.device = device or ("cuda:0" if wp.is_cuda_available() else "cpu")
         self.terrain = terrain or field.upload([world], self.device)
         self.many = isinstance(scene, (list, tuple))
@@ -367,7 +390,7 @@ class Renderer:
         b.start, b.n = wp.array(np.concatenate([[0], np.cumsum(count)]).astype(np.int32), dtype=wp.int32, device=self.device), len(count)
         return b
 
-    def __call__(self, qpos, eye, target, sun, lamps=None, size=(960, 540), fov=55.0, spp=4, flux=1361.0, up=(0, 0, 1), cut=True, torch=0.0):
+    def __call__(self, qpos, eye, target, sun, lamps=None, size=(960, 540), fov=55.0, spp=4, flux=None, up=(0, 0, 1), cut=True, torch=0.0):
         """Render an (h, w, 3) uint8 image. Exposure adapts like an eye: at once after a cut, gradually otherwise.
 
         With a list of scenes, qpos and lamps are lists too. torch is the strength in candela of a lamp at the camera.
@@ -385,13 +408,28 @@ class Renderer:
         lamps = [np.zeros(len(a.count)) for a in self.actors] if lamps is None else lamps
         if not self.actors and not torch:
             torch = 1e-6  # there must be something to draw, even if it cannot be seen
+        flux_v = float(self.body.solar_flux_w_m2) if flux is None else float(flux)
+        atm, app = self.body.atmosphere, self.body.appearance
+        sun_h = max(float(sun[2]), 0.0)
+        sun_z = max(float(sun[2]), 0.08)
+        if atm.optical_depth > 0.0:
+            trans = float(np.exp(-atm.optical_depth / sun_z))
+            direct_flux = flux_v * trans
+            sky_amb = flux_v * sun_h * (1.0 - trans) * atm.sky_diffuse_fraction * float(np.exp(-0.35 * atm.optical_depth)) / 3.14159
+        else:
+            direct_flux = flux_v
+            sky_amb = 0.0
         with wp.ScopedDevice(self.device):
             if self.size != size:
                 Z = lambda t: wp.zeros((h, w), dtype=t)
                 self.size, self.buf = size, (Z(wp.vec3), Z(wp.float32), Z(wp.vec3), Z(wp.float32), Z(wp.float32), wp.zeros((h, w, 3), dtype=wp.uint8))
             out, depth, tint, bounce, spare, img = self.buf
-            wp.launch(camera_kernel, (h, w), [self.terrain, self._bodies(qpos, lamps, (eye, f, torch) if torch else None), 0, wp.vec3(*eye), wp.vec3(*r), wp.vec3(*u), wp.vec3(*f), w, h,
-                      float(np.tan(np.radians(fov) / 2)), wp.vec3(*map(float, sun)), float(flux), spp, self.frame], [out, depth, tint, bounce])
+            wp.launch(camera_kernel, (h, w), [
+                self.terrain, self._bodies(qpos, lamps, (eye, f, torch) if torch else None), 0, wp.vec3(*eye), wp.vec3(*r), wp.vec3(*u), wp.vec3(*f), w, h,
+                float(np.tan(np.radians(fov) / 2)), wp.vec3(*map(float, sun)), float(direct_flux), float(self.body.thermal.albedo),
+                wp.vec3(*app.surface_rgb), wp.vec3(*app.rock_rgb), wp.vec3(*app.sky_rgb), float(sky_amb), float(app.haze_density),
+                1 if app.regolith_brdf else 0, spp, self.frame,
+            ], [out, depth, tint, bounce])
             for step in (1, 2, 4, 8):
                 wp.launch(smooth_kernel, (h, w), [bounce, depth, step], [spare])
                 bounce, spare = spare, bounce

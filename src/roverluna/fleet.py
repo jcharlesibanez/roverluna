@@ -38,12 +38,15 @@ class Rover:
 class Site:
     """A generated world, and the places on it where a rover can park."""
 
-    def __init__(self, size=64, noise=0.4, seed=0, kind="surface"):
+    def __init__(self, size=64, noise=0.4, seed=0, kind="surface", body=None):
         """size is in metres. noise 0 is flat and empty, 1 is broken up by hills, craters and rocks. kind is one of terrain.KINDS."""
+        from .bodies import resolve_body
+
         if size not in SIZES:
             raise ValueError(f"size must be one of {list(SIZES)}, got {size}")
         if "cave" in kind and size < MIN_CAVE_SIZE:
             raise ValueError(f"A lava tube needs a world of at least {MIN_CAVE_SIZE} m.")
+        self.body = resolve_body(body)
         self.size, self.noise, self.seed, self.kind = size, noise, seed, kind
         self.door = None  # a parking place beside the way into the cave
         for k in range(50):
@@ -51,10 +54,10 @@ class Site:
             try:
                 self.world_seed = seed + 1_000_003 * k
                 if "cave" in kind:
-                    self.world, start = mission_world(kind, self.world_seed, noise, size)
+                    self.world, start = mission_world(kind, self.world_seed, noise, size, body=self.body)
                     self.door = start[:2] + 3.0 * np.array([np.cos(start[2]), np.sin(start[2])])
                 else:
-                    self.world: World = make_world(kind, self.world_seed, noise, int(round(size / RES)))
+                    self.world: World = make_world(kind, self.world_seed, noise, int(round(size / RES)), body=self.body)
             except ValueError:
                 continue
             drive, park = masks(self.world)
@@ -137,16 +140,18 @@ def next_color(rover: Rover, rovers: list[Rover], step=1) -> str:
 class Fleet:
     """All the missions on one world, stepped together."""
 
-    def __init__(self, site: Site, rovers: list[Rover], policy, *, design=None, soc=1.0, sun=None, deadline_s=float("inf")):
+    def __init__(self, site: Site, rovers: list[Rover], policy, *, design=None, soc=1.0, sun=None, deadline_s=float("inf"), body=None):
         import torch
 
         from . import mapping
+        from .bodies import resolve_body
         from .mission import Mission
         from .sun import direction
 
         if not rovers:
             raise ValueError("a fleet needs at least one rover")
         self.site, self.rovers = site, rovers
+        self.body = resolve_body(body if body is not None else getattr(site, "body", getattr(site.world, "body_id", "moon")))
         self.res = mapping.RES
         # The team parked nearest to the cave goes in first. The others start on the surface.
         door = site.world.centerline[0, :2] if site.world.centerline is not None else None
@@ -155,7 +160,7 @@ class Fleet:
             sun = direction(SUN_AZIMUTH, SUN_ELEVATION)
         self.missions = [
             Mission([site.world], [np.array([r.x, r.y, 0.0], np.float32)], policy, r.roverlings, True, sun, seed=site.seed + i, drive_out=0.0,
-                    design=design, soc=soc, deadline_s=deadline_s, depth_w=12.0 if i == first else 0.0)
+                    design=design, soc=soc, deadline_s=deadline_s, depth_w=12.0 if i == first else 0.0, body=self.body)
             for i, r in enumerate(rovers)
         ]
         for i, m in enumerate(self.missions):
@@ -202,7 +207,7 @@ class Fleet:
 
         if not teams:
             return
-        links, group, connected = network(teams, RADIO_ROCK)
+        links, group, connected = network(teams, float(self.body.terrain.rf_rock_penetration_m))
         self.links = links
         holders, k = {}, 0
         for m in teams:
@@ -272,7 +277,8 @@ class Fleet:
         from .render import Renderer
 
         if self.renderer is None:
-            self.renderer = Renderer([m.sim.scene for m in self.missions], self.site.world, terrain=self.missions[0].sim.terrain, paint=[PALETTE[r.color] for r in self.rovers])
+            self.renderer = Renderer([m.sim.scene for m in self.missions], self.site.world, terrain=self.missions[0].sim.terrain,
+                                     paint=[PALETTE[r.color] for r in self.rovers], body=self.body)
         qpos = [m.sim.qpos[0].cpu().numpy() for m in self.missions]
         lamps = [lamps_on(dict(light=m.power.light[0].tolist(), phase=int(m.phase[0]))) for m in self.missions]
         pose, quat = self.missions[team].sim.pose()

@@ -46,6 +46,7 @@ class World:
     # Elevation angle (rad) of the distant skyline per degree of map azimuth (0 = +x, CCW).
     horizon: np.ndarray = field(default_factory=lambda: np.zeros(N_HORIZON, np.float32))
     centerline: np.ndarray | None = None  # (k, 3) the main tube, from the top of the way in
+    body_id: str = "moon"
 
     @property
     def ground(self) -> np.ndarray:
@@ -234,17 +235,22 @@ def _on_surface(S, rock, rng, name, max_slope=9.0, **place) -> World:
     return World(S, F, C, hole, rock, spawn, goals, name, **place)
 
 
-def surface_world(seed=0, n=512, difficulty=0.5, name=None) -> World:
+def surface_world(seed=0, n=512, difficulty=0.5, name=None, body=None) -> World:
     """Generated ground. difficulty 0 is a nearly empty plain, 1 is old, hilly, cratered to saturation and bouldery."""
+    from .bodies import resolve_body
+
+    b = resolve_body(body)
+    tp = b.terrain
     rng = np.random.default_rng(seed)
     d, size = float(np.clip(difficulty, 0, 1)), n * RES
-    S = fbm(n, RES, rng, hurst=0.95, rms=0.05 + 0.5 * d, max_wave=45.0)
-    craters = add_craters(S, RES, rng, 0.006 + 0.074 * d, dmax=min(6 + 40 * d, 0.45 * size))
-    S += fbm(n, RES, rng, hurst=0.6, rms=0.003 + 0.004 * d, max_wave=1.5)
+    S = fbm(n, RES, rng, hurst=0.95, rms=(0.05 + 0.5 * d) * tp.roughness_scale, max_wave=45.0)
+    craters = add_craters(S, RES, rng, (0.006 + 0.074 * d) * tp.crater_density_scale, dmax=min(6 + 40 * d, 0.45 * size))
+    S += fbm(n, RES, rng, hurst=0.6, rms=(0.003 + 0.004 * d) * tp.roughness_scale, max_wave=1.5)
     rock = np.zeros_like(S)
-    add_rocks(S, rock, RES, rng, 0.01 + 0.06 * d, craters=craters)
+    add_rocks(S, rock, RES, rng, (0.01 + 0.06 * d) * tp.rock_density_scale, craters=craters)
     S -= S.mean()
-    return _on_surface(S, rock, rng, name or f"surface-{seed}")
+    default_name = f"surface-{seed}" if b.id == "moon" else f"{b.id}-surface-{seed}"
+    return _on_surface(S, rock, rng, name or default_name, body_id=b.id)
 
 
 # --------------------------------------------------------------------------- caves
@@ -355,7 +361,7 @@ def _entrance(S, land, rng, size, inset, ramp):
     return best[1:]
 
 
-def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface", skylights=True, deep=False) -> World:
+def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface", skylights=True, deep=False, body=None) -> World:
     """A lava tube under generated or NASA ground, entered where its roof has fallen in.
 
     The tube winds, widens and narrows, and splits into side passages that end in hardened lava or join up again. Its
@@ -363,14 +369,18 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     `skylights=False`. With `deep=True`, generates a larger multi-branch sealed cave with a single surface opening.
     inset is the distance from the map edge to the top of the way in.
     """
+    from .bodies import resolve_body
+
+    b = resolve_body(body)
+    tp = b.terrain
     rng = np.random.default_rng(seed + 77_000)
     d, size = float(np.clip(difficulty, 0, 1)), n * RES
-    base = surface_world(seed + 500_000, n, 0.8 * d) if ground == "surface" else lola_world(seed=seed + 500_000, n=n, difficulty=difficulty)
+    base = surface_world(seed + 500_000, n, 0.8 * d, body=b) if ground == "surface" else lola_world(seed=seed + 500_000, n=n, difficulty=difficulty, body=b)
     S, rock_s = base.S.copy(), base.rock
 
     # Small maps only have room for a small tube.
     room = np.clip((size - 32) / 32, 0, 1)
-    width = (5.0 if deep else 4.5) + room * rng.uniform(1.0 if deep else 0.8, 4.0)
+    width = ((5.0 if deep else 4.5) + room * rng.uniform(1.0 if deep else 0.8, 4.0)) * tp.cave_width_scale
     height = np.clip(width * rng.uniform(0.40 if deep else 0.38, 0.52 if deep else 0.5), 2.5 if deep else 2.3, 4.4 if deep else 4.2)
     roof = 1.4 + room * rng.uniform(0.6, 2.4)
     depth = height + roof + 0.6
@@ -549,7 +559,7 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     chance = np.where(pit, 0.1 + 0.6 * foot, 0.08 + 0.35 * np.clip(walls, 0, 1) ** 3) + 0.9 * rubble
     for p in taken:
         chance[_along(p, X, Y, None, 1.0)[0] < 0.9] = 0
-    add_rocks(F, rock_f, RES, rng, 0.35 + 0.5 * d, dmax=1.0, chance=chance * inside)
+    add_rocks(F, rock_f, RES, rng, (0.35 + 0.5 * d) * tp.rock_density_scale, dmax=1.0, chance=chance * inside)
     S = np.where(pit & hole, F, S)
     C = np.where(tube & ~hole, np.maximum(C, F), F)
 
@@ -569,10 +579,11 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     i = rng.integers(max(k - 8, 2), max(m - 6, k), 256)
     sp, nx = path[i], path[np.minimum(i + 2, m - 1)]
     yaw = np.arctan2(nx[:, 1] - sp[:, 1], nx[:, 0] - sp[:, 0]) + np.pi * (rng.random(256) < 0.3)
-    default_name = f"deep-cave-{seed}" if deep else f"{'cave' if ground == 'surface' else 'polar-cave'}-{seed}"
+    prefix = "" if b.id == "moon" else f"{b.id}-"
+    default_name = f"{prefix}deep-cave-{seed}" if deep else f"{prefix}{'cave' if ground == 'surface' else 'polar-cave'}-{seed}"
     return replace(base, S=S, F=F, C=C, hole=hole.astype(np.float32), rock=np.where(inside, rock_f, rock_s).astype(np.float32),
                    spawn=np.stack([sp[:, 0], sp[:, 1], yaw], 1).astype(np.float32), goals=goals,
-                   name=name or default_name,
+                   name=name or default_name, body_id=b.id,
                    centerline=np.concatenate([path, floor[:, None]], 1).astype(np.float32))
 
 
@@ -613,11 +624,14 @@ def far_horizon(z, px, py, pixel, eye=1.0, near=40.0):
     return np.nan_to_num(np.nanmax(ang, axis=1), nan=0.0).astype(np.float32)
 
 
-def lola_world(site="Site01", cx=None, cy=None, n=512, seed=0, difficulty=0.4, name=None) -> World:
+def lola_world(site="Site01", cx=None, cy=None, n=512, seed=0, difficulty=0.4, name=None, body=None) -> World:
     """A patch of real terrain. LOLA gives the 5 m shape; finer detail is generated.
 
     cx, cy are pixel coordinates in the map. If omitted, a random gentle patch is used.
     """
+    from .bodies import resolve_body
+
+    celestial = resolve_body(body)
     rng = np.random.default_rng(seed + 31_000)
     z, x0, y0, pixel = load_lola(site)
     m = int(np.ceil(n * RES / pixel)) + 4
@@ -642,21 +656,21 @@ def lola_world(site="Site01", cx=None, cy=None, n=512, seed=0, difficulty=0.4, n
     lat, lon = polar_latlon(x0 + (cx + 0.5) * pixel, y0 + (cy + 0.5) * pixel)
     # In this projection local north points away from the pole, along (sin lon, cos lon).
     return _on_surface(S, rock, rng, name or f"{site}-{cx}-{cy}", max_slope=14, lat=float(lat), lon=float(lon),
-                       grid_rot=float(-np.radians(lon)), horizon=far_horizon(z, cx, cy, pixel))
+                       grid_rot=float(-np.radians(lon)), horizon=far_horizon(z, cx, cy, pixel), body_id=celestial.id)
 
 
 KINDS = ("surface", "cave", "lola", "lola-cave", "deep-cave")
 
 
-def make_world(kind="surface", seed=0, difficulty=0.5, n=512, **kw) -> World:
+def make_world(kind="surface", seed=0, difficulty=0.5, n=512, body=None, **kw) -> World:
     """kind is surface, cave, lola (real south pole ground), lola-cave, or deep-cave (large single-opening sealed tube)."""
     if kind == "surface":
-        return surface_world(seed, n, difficulty, **kw)
+        return surface_world(seed, n, difficulty, body=body, **kw)
     if kind == "lola":
-        return lola_world(seed=seed, n=n, difficulty=difficulty, **kw)
+        return lola_world(seed=seed, n=n, difficulty=difficulty, body=body, **kw)
     if kind in ("cave", "lola-cave", "deep-cave"):
         if kind == "deep-cave":
             kw.setdefault("skylights", False)
             kw.setdefault("deep", True)
-        return cave_world(seed, n, difficulty, ground="lola" if kind == "lola-cave" else "surface", **kw)
+        return cave_world(seed, n, difficulty, ground="lola" if kind == "lola-cave" else "surface", body=body, **kw)
     raise ValueError(f"unknown terrain kind {kind!r}: use {', '.join(KINDS)}")

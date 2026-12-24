@@ -198,7 +198,7 @@ def body_occluded(p: wp.vec3, d: wp.vec3, bodies: wp.array2d(dtype=wp.vec4), e: 
 @wp.kernel
 def light_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), pos: wp.array2d(dtype=wp.vec3), nrm: wp.array2d(dtype=wp.vec3),
                  sun: wp.array(dtype=wp.vec3), flux: wp.array(dtype=wp.float32), bounce_rays: int, seed: int,
-                 bodies: wp.array2d(dtype=wp.vec4), nrob: int, owner: wp.array(dtype=wp.int32),
+                 bodies: wp.array2d(dtype=wp.vec4), nrob: int, owner: wp.array(dtype=wp.int32), albedo: float,
                  direct: wp.array2d(dtype=wp.float32), diffuse: wp.array2d(dtype=wp.float32)):
     """Direct sunlight, and sunlight reflected once off the ground (W/m^2), on small flat plates."""
     e, i = wp.tid()
@@ -222,7 +222,7 @@ def light_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), pos: wp.array2d(d
             if cs > 0.0:
                 acc += cs * sun_visible(t, m, q + qn * 0.03, s, 1)
     if bounce_rays > 0:
-        diffuse[e, i] = flux[e] * float(ALBEDO) * acc / float(bounce_rays)
+        diffuse[e, i] = flux[e] * albedo * acc / float(bounce_rays)
 
 
 @wp.kernel

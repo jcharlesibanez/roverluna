@@ -59,12 +59,35 @@ def sun_enu(jd, lat, lon):
                      np.sin(la) * np.sin(b0) + np.cos(la) * np.cos(b0) * np.cos(H)], -1), R
 
 
-def sun_in_map(jd, world):
+def sun_enu_body(jd, lat, lon, body):
+    """Analytical Sun ENU unit vector for any celestial body using its solar day and axial tilt."""
+    days = np.asarray(jd, float) - 2451545.0
+    sec = days * 86400.0
+    hour_ang = 2.0 * np.pi * ((sec / body.solar_day_s) % 1.0) + np.radians(lon)
+    # Approximate seasonal declination over an Earth-year-scaled orbital period.
+    dec = np.radians(body.axial_tilt_deg) * np.sin(2.0 * np.pi * days / 365.25)
+    la = np.radians(lat)
+    v = np.stack([
+        np.cos(dec) * np.sin(hour_ang),
+        np.cos(la) * np.sin(dec) - np.sin(la) * np.cos(dec) * np.cos(hour_ang),
+        np.sin(la) * np.sin(dec) + np.cos(la) * np.cos(dec) * np.cos(hour_ang),
+    ], -1)
+    return v, float(body.solar_flux_w_m2)
+
+
+def sun_in_map(jd, world, body=None):
     """Unit vector to the Sun in the map frame of a World, and sunlight intensity in W/m^2."""
-    v, R = sun_enu(jd, world.lat, world.lon)
+    from .bodies import resolve_body
+
+    b = resolve_body(body if body is not None else getattr(world, "body_id", "moon"))
+    if b.id == "moon":
+        v, R = sun_enu(jd, world.lat, world.lon)
+        flux = SOLAR_CONSTANT / R**2
+    else:
+        v, flux = sun_enu_body(jd, world.lat, world.lon, b)
     c, s = np.cos(world.grid_rot), np.sin(world.grid_rot)
     out = np.stack([c * v[..., 0] - s * v[..., 1], s * v[..., 0] + c * v[..., 1], v[..., 2]], -1)
-    return out.astype(np.float32), SOLAR_CONSTANT / R**2
+    return out.astype(np.float32), flux
 
 
 def direction(azimuth_deg, elevation_deg):

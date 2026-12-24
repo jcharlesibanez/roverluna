@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 
+from .bodies import PRESET_NAMES, SCHEMA as BODY_SCHEMA
 from .design import DESIGN_LIMITS, Design, Requirements
 from .experiments import BATCH, Budget, reply
 from .fleet import SIZES
@@ -37,8 +38,16 @@ def describe(budget=None):
         requirements[key]["default"] = value
     failure = dict(carrier=bounded(1, 4, "integer"), scout=bounded(1, 4, "integer"), at_s=bounded(0, 86399, "integer"))
     axes = {k: dict(type="array", items=v, minItems=1) for k, v in design.items() if k != "name"}
+    body_spec = dict(
+        oneOf=[
+            dict(type="string", description=f"Preset ({', '.join(PRESET_NAMES)}) or path to a {BODY_SCHEMA} JSON file."),
+            dict(type="object", description=f"Inline {BODY_SCHEMA} celestial body object (supports 'extends')."),
+        ],
+        default="moon",
+    )
     study = obj(dict(
         schema=dict(const=STUDY), seed=dict(bounded(0, 2**31 - 500000, "integer"), default=17),
+        body=body_spec,
         trials=dict(bounded(1, 10000, "integer"), default=1), terrain=dict(enum=list(KINDS), default="surface"),
         size=dict(enum=list(SIZES), default=64), seconds=dict(bounded(1, 86400, "integer"), default=180),
         difficulty=interval(0, 1, 0.4), charge=interval(0, 1, 1), sun_elevation=interval(-90, 90, 12),

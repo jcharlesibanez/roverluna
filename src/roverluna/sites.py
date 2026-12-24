@@ -48,7 +48,7 @@ def reachable(world: World, start_xy):
     return hit[0] & ~hole | hole & (hit[0] | hit[1]), hit[1] & open_tube & ~hole
 
 
-def mission_world(kind="cave", seed=0, difficulty=0.4, size=64) -> tuple[World, np.ndarray]:
+def mission_world(kind="cave", seed=0, difficulty=0.4, size=64, body=None) -> tuple[World, np.ndarray]:
     """A map with room for the rover, and the rover's start pose. size is in metres."""
     if kind not in KINDS:
         raise ValueError(f"unknown terrain kind {kind!r}: use {', '.join(KINDS)}")
@@ -59,7 +59,7 @@ def mission_world(kind="cave", seed=0, difficulty=0.4, size=64) -> tuple[World, 
         for k in range(40):
             # Some maps have no room for a tube, or a way in that cannot be driven. Take the next one instead.
             try:
-                w = make_world(kind, seed + 1_000_003 * k, difficulty, n, inset=14.0)
+                w = make_world(kind, seed + 1_000_003 * k, difficulty, n, inset=14.0, body=body)
                 c = w.centerline
                 d = c[4, :2] - c[0, :2]
                 d /= np.linalg.norm(d)
@@ -70,7 +70,7 @@ def mission_world(kind="cave", seed=0, difficulty=0.4, size=64) -> tuple[World, 
             except ValueError:
                 continue
         raise ValueError("No cave fits on this map. Use a larger size or less noise.")
-    w = make_world(kind, seed, difficulty, n)
+    w = make_world(kind, seed, difficulty, n, body=body)
     # Park on the smoothest 4 m patch near the middle, well away from the map edge.
     slope = slope_deg(gaussian_filter(w.S, 2), w.res)[::4, ::4]
     rough = uniform_filter(slope, 11) + 0.5 * maximum_filter(slope, 11) + 150 * bumps(w.S, w.res)[::4, ::4]

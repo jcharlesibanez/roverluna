@@ -16,14 +16,14 @@ from .interface import SimRobot
 COLUMNS = ("time_s", "v_m_s", "w_rad_s", "x_m", "y_m", "yaw_rad")
 
 
-def course(design, slope, gravity):
+def course(design, slope, gravity, body=None):
     """Launch at the centre of a 64 m plane after a three-second settling period."""
     number(slope, "slope", -30, 30)
     x = (np.arange(640) - 320) * RES
     z = np.tile((x * np.tan(np.radians(slope))).astype("f"), (640, 1))
     start = np.array([[32, 32, 0]], dtype="f")
     w = World(z, *_flat_layers(z), np.zeros_like(z), start, start, "incline")
-    robot = SimRobot(w, start, design=design, gravity=gravity)
+    robot = SimRobot(w, start, design=design, gravity=gravity, body=body)
     for _ in range(round(3 / robot.period)):
         robot.stop()
     return robot
@@ -61,9 +61,13 @@ def residuals(sim, measured):
 
 
 def calibrate(args):
+    from ..bodies import resolve_body
+
     data = measurements(args.file)
     design = parse(Design, json.loads(Path(args.design).read_text())) if args.design else Design()
-    robot = course(design, args.slope, args.gravity)
+    body = resolve_body(args.body) if getattr(args, "body", None) else None
+    gravity = args.gravity if args.gravity is not None else (body.gravity_m_s2 if body is not None else 9.80665)
+    robot = course(design, args.slope, gravity, body=body)
     predicted = [pose(robot)]
     for _, v, w, *_ in data[:-1]:
         robot.send(float(v), float(w))
@@ -71,7 +75,8 @@ def calibrate(args):
         if np.any(np.abs(predicted[-1][:2] - 32) >= 31):
             raise ValueError("Trajectory left the test course")
     result = residuals(np.array(predicted), data[:, 3:])
-    result.update(schema="roverluna.bench.v1", design=asdict(design), gravity_m_s2=args.gravity,
+    result.update(schema="roverluna.bench.v1", design=asdict(design), gravity_m_s2=gravity,
+                  body=body.id if body is not None else None,
                   slope_deg=args.slope, provenance=provenance(), log_sha256=digest(args.file),
                   measured=data.tolist(), simulated_xy_yaw=np.asarray(predicted).tolist())
     with Path(args.out).open("x") as f:

@@ -60,9 +60,10 @@ def lamps_on(row):
     return [False] + [bool(l < 5.0 and row["phase"] == 3) for l in row["light"][1:]]
 
 
-def make_film(mission, world: World, path, sun, fps=20, speedup=6.0, shots=8.0, spp=3, max_frames=None):
+def make_film(mission, world: World, path, sun, fps=20, speedup=6.0, shots=8.0, spp=3, max_frames=None, body=None):
     rows, maps = mission.record.rows, mission.record.maps
-    R, K = Renderer(mission.sim.scene, world), mission.K
+    b = body if body is not None else getattr(mission, "body", None)
+    R, K = Renderer(mission.sim.scene, world, body=b), mission.K
     ids = np.arange(0, len(rows), max(speedup / fps / mission.sim.control_dt, 1e-6))
     ids = np.unique(np.minimum(ids.astype(int), len(rows) - 1))[:max_frames]
     pts = np.array([r["pos"][:, :2] for r in rows])
@@ -70,7 +71,7 @@ def make_film(mission, world: World, path, sun, fps=20, speedup=6.0, shots=8.0, 
     hi = np.clip(pts.reshape(-1, 2).max(0) + 7, 0, world.size)
     span = min(max((hi - lo).max(), 20.0), world.size)
     lo = np.clip((lo + hi) / 2 - span / 2, 0, world.size - span)
-    panel, font = Panel(world, K, window=(lo[0], lo[1], span)), ImageFont.load_default(22)
+    panel, font = Panel(world, K, window=(lo[0], lo[1], span), body=b), ImageFont.load_default(22)
     writer = imageio.get_writer(str(path), fps=fps, codec="libx264", quality=6, macro_block_size=8)
     cam, who, last_who, last_shot = None, 0, None, -1
     try:

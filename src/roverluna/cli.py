@@ -35,21 +35,113 @@ def interface(_):
 
 
 def drive(a):
+    from .bodies import resolve_body
     from .mission import mission_world
     from .sun import direction
     from .viewer import drive as go
 
-    w, start = mission_world(a.terrain, a.seed, a.difficulty, a.size)
-    go(w, start, a.rover, direction(a.sun_azimuth, a.sun_elevation))
+    b = resolve_body(a.body)
+    w, start = mission_world(a.terrain, a.seed, a.difficulty, a.size, body=b)
+    go(w, start, a.rover, direction(a.sun_azimuth, a.sun_elevation), body=b)
+
+
+def body_cmd(a):
+    from .bodies import BODIES, available_body_names, custom_bodies_dir, resolve_body, save_body
+
+    if a.action == "list":
+        rows = [resolve_body(name).summary() for name in available_body_names()]
+        if a.json:
+            print(json.dumps(rows, indent=2))
+            return
+        print(f"{'ID':<16} {'Name':<18} {'g (m/s2)':>8} {'Flux (W/m2)':>11} {'Atm (Pa)':>10} {'Cave (K)':>8} {'RF (m)':>6}")
+        for r in rows:
+            print(f"{r['id']:<16} {r['name']:<18} {r['gravity_m_s2']:>8.3f} {r['solar_flux_w_m2']:>11.1f} {r['pressure_pa']:>10.1f} {r['cave_temp_k']:>8.1f} {r['rf_rock_penetration_m']:>6.1f}")
+        return
+    if a.action == "show":
+        b = resolve_body(a.extends)
+        print(json.dumps(b.to_dict(), indent=2))
+        return
+    # action == "create"
+    try:
+        base = resolve_body(a.extends)
+        overrides = {}
+        if a.id:
+            overrides["id"] = a.id
+        if a.name:
+            overrides["name"] = a.name
+        if a.description:
+            overrides["description"] = a.description
+        if a.gravity is not None:
+            overrides["gravity_m_s2"] = a.gravity
+        if a.flux is not None:
+            overrides["solar_flux_w_m2"] = a.flux
+        atm = {}
+        if a.pressure is not None:
+            atm["pressure_pa"] = a.pressure
+        if a.ambient_temp is not None:
+            atm["ambient_temp_k"] = a.ambient_temp
+        if a.convection is not None:
+            atm["convection_w_m2_k"] = a.convection
+        if a.optical_depth is not None:
+            atm["optical_depth"] = a.optical_depth
+        if a.sky_diffuse is not None:
+            atm["sky_diffuse_fraction"] = a.sky_diffuse
+        if a.sky_temp is not None:
+            atm["sky_temp_k"] = a.sky_temp
+        if atm:
+            overrides["atmosphere"] = atm
+        th = {}
+        if a.albedo is not None:
+            th["albedo"] = a.albedo
+        if a.cave_temp is not None:
+            th["cave_temp_k"] = a.cave_temp
+        if a.shadow_temp is not None:
+            th["shadow_temp_k"] = a.shadow_temp
+        if th:
+            overrides["thermal"] = th
+        soil = {}
+        if a.friction is not None:
+            soil["friction_deg"] = a.friction
+        if soil:
+            overrides["soil"] = soil
+        terr = {}
+        if a.rf_rock is not None:
+            terr["rf_rock_penetration_m"] = a.rf_rock
+        if terr:
+            overrides["terrain"] = terr
+        app = {}
+        if a.surface_rgb is not None:
+            app["surface_rgb"] = tuple(a.surface_rgb)
+        if a.sky_rgb is not None:
+            app["sky_rgb"] = tuple(a.sky_rgb)
+        if a.haze is not None:
+            app["haze_density"] = a.haze
+        if app:
+            overrides["appearance"] = app
+        if "id" not in overrides and base.id in BODIES:
+            overrides["id"] = f"custom-{base.id}"
+        if "name" not in overrides and "id" in overrides:
+            overrides["name"] = overrides["id"].replace("-", " ").title()
+        created = base.with_overrides(**overrides)
+        out_path = Path(a.out) if a.out else custom_bodies_dir() / f"{created.id}.json"
+        save_body(created, out_path)
+    except (ValueError, OSError) as error:
+        raise SystemExit(str(error)) from error
+    if a.json:
+        print(json.dumps({"saved": str(out_path), "body": created.to_dict()}, indent=2))
+    else:
+        print(f"Saved {created.name} ({created.id}) to {out_path}")
 
 
 def train(a):
     from .ppo import train as go
 
+    body = a.body[0] if len(a.body) == 1 else a.body
     go(
         a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init,
         start_level=a.level, shielded=a.shielded, recurrent=a.recurrent,
         waypoint_mix=a.waypoint_mix, shield_penalty=a.shield_penalty, energy_stress=a.energy_stress,
+        body=body,
     )
     print(f"Saved {a.out}/policy.pt")
 
@@ -160,24 +252,24 @@ def benchmark(a):
 def evaluate(a):
     from .evaluate import compare
 
-    rows = compare(_policy(a.policy), a.terrain, a.roverlings, a.maps, a.seconds)
+    rows = compare(_policy(a.policy), a.terrain, a.roverlings, a.maps, a.seconds, body=a.body)
     if a.out:
         from .evaluate import EVAL_SEED
         from .provenance import digest, provenance
 
         Path(a.out).write_text(json.dumps(rows, indent=1))
         meta = dict(provenance(a.policy), results_sha256=digest(a.out), maps=a.maps, seed=EVAL_SEED, roverlings=a.roverlings,
-                    seconds=a.seconds, terrain=a.terrain, difficulty=[0.4, 1.0], simulation_seed=7)
+                    seconds=a.seconds, terrain=a.terrain, body=a.body, difficulty=[0.4, 1.0], simulation_seed=7)
         Path(str(a.out) + ".meta.json").write_text(json.dumps(meta, indent=2))
 
 
-def _sun(a, world, start):
+def _sun(a, world, start, body=None):
     from datetime import datetime
 
     from .sun import direction, julian_day, sun_in_map
 
     if a.date:
-        v, _ = sun_in_map(julian_day(datetime.fromisoformat(a.date)), world)
+        v, _ = sun_in_map(julian_day(datetime.fromisoformat(a.date)), world, body=body)
         print(f"Sun at {np.degrees(np.arcsin(v[2])):.2f} degrees elevation")
         return v
     return direction(np.degrees(start[2]) + 140, a.sun_elevation)
@@ -201,8 +293,13 @@ def plan(a):
 def mission(a):
     import warp as wp
 
+    from .bodies import resolve_body
     from .mission import Mission, mission_world, run
 
+    try:
+        body = resolve_body(a.body)
+    except (ValueError, OSError) as error:
+        raise SystemExit(str(error)) from error
     if a.plan:
         from .planning import load_placement
 
@@ -215,8 +312,8 @@ def mission(a):
         duration = 360
         if a.carrier != 1:
             raise SystemExit("--carrier requires --plan")
-        w, start = mission_world(a.terrain, a.seed, a.difficulty, a.size)
-    sun = _sun(a, w, start)
+        w, start = mission_world(a.terrain, a.seed, a.difficulty, a.size, body=body)
+    sun = _sun(a, w, start, body=body)
 
     policy = _policy(a.policy, "cuda:0" if wp.is_cuda_available() else "cpu")
     directives = None
@@ -228,7 +325,7 @@ def mission(a):
             raise SystemExit(str(error)) from error
     m = Mission([w], [start], policy, a.roverlings, not a.independent, sun, a.charge, a.seed,
                 record=bool(a.video), drive_out=0.0 if a.plan else 3.0,
-                cave_only=True if a.cave_only else None, directives=directives)
+                cave_only=True if a.cave_only else None, directives=directives, body=body)
     samples = []
 
     def show(_, mission):
@@ -256,7 +353,7 @@ def mission(a):
             height_sha256=hashlib.sha256(w.S.astype("<f4").tobytes()).hexdigest(),
             policy_sha256=hashlib.sha256(Path(a.policy).read_bytes()).hexdigest(),
             carrier=a.carrier, start_xy_yaw=start.tolist(), drive_out_m=0 if a.plan else 3,
-            terrain=a.terrain,
+            body=body.summary(), terrain=a.terrain,
             difficulty=a.difficulty, sun_vector=np.asarray(sun).tolist(), initial_charge=a.charge,
             coordinated=not a.independent, recall_s=a.recall, duration_s=m.t * m.sim.control_dt, requested_s=seconds,
             samples=samples, summary=summary,
@@ -268,16 +365,21 @@ def mission(a):
     if a.video:
         from .film import make_film
 
-        make_film(m, w, a.video, sun, speedup=a.speedup)
+        make_film(m, w, a.video, sun, speedup=a.speedup, body=body)
         print(f"Saved {a.video}")
 
 
 def watch(a):
+    from .bodies import resolve_body
     from .watch import Show
     from .watch import watch as go
 
+    try:
+        body = resolve_body(a.body)
+    except (ValueError, OSError) as error:
+        raise SystemExit(str(error)) from error
     seed = int(np.random.default_rng().integers(1_000_000)) if a.seed is None else a.seed
-    print(f"Terrain: {a.terrain}, seed {seed}. See it again with: roverluna watch --terrain {a.terrain} --seed {seed}")
+    print(f"Body: {body.name}, terrain: {a.terrain}, seed {seed}. See it again with: roverluna watch --body {a.body} --terrain {a.terrain} --seed {seed}")
     directives = None
     if a.directives:
         from .directives import load_directives
@@ -286,7 +388,7 @@ def watch(a):
         except (ValueError, OSError) as error:
             raise SystemExit(str(error)) from error
     go(Show(_policy(a.policy), a.terrain, seed, a.difficulty, a.roverlings, not a.independent, a.charge, a.sun_elevation, a.speed, a.size,
-            cave_only=True if a.cave_only else None, directives=directives))
+            cave_only=True if a.cave_only else None, directives=directives, body=body))
 
 
 def export(a):
@@ -325,17 +427,43 @@ def build_parser():
         return s
 
     def world(s, terrain="cave", seed=0):
+        s.add_argument("--body", default="moon", help="celestial body preset (moon, mars, mercury, ceres, europa, titan, earth) or custom JSON path")
         s.add_argument("--terrain", choices=kinds, default=terrain, help="cave is a lava tube, lola is real NASA south pole terrain")
         s.add_argument("--seed", type=int, default=seed, help="which generated map" + ("" if seed is not None else " (default: a random one)"))
         s.add_argument("--difficulty", type=float, default=0.4, help="0 is gentle, 1 is rough")
         s.add_argument("--size", type=int, default=128, choices=range(32, 129, 16), help="width of the map in metres, at least 48 for a cave")
         s.add_argument("--sun-elevation", type=float, default=12.0, help="degrees above the horizon")
 
+    s = cmd("body", body_cmd, "List, inspect, or create parameterized celestial body definitions.")
+    s.add_argument("--action", choices=["list", "show", "create"], default="list", help="list presets, show a body JSON, or create a custom body")
+    s.add_argument("--extends", default="moon", help="base preset or JSON file to inspect or extend")
+    s.add_argument("--id", help="slug identifier for a new custom body (e.g. mars-storm)")
+    s.add_argument("--name", help="display name for a new custom body")
+    s.add_argument("--description", help="short description of the environment")
+    s.add_argument("--gravity", type=float, help="surface gravity in m/s^2 (0.05 to 25)")
+    s.add_argument("--flux", type=float, help="top-of-atmosphere solar irradiance in W/m^2")
+    s.add_argument("--pressure", type=float, help="atmospheric surface pressure in Pa (0 = vacuum)")
+    s.add_argument("--ambient-temp", type=float, help="near-surface atmospheric temperature in K")
+    s.add_argument("--convection", type=float, help="convective heat transfer coefficient in W/(m^2*K)")
+    s.add_argument("--optical-depth", type=float, help="zenith atmospheric optical depth tau")
+    s.add_argument("--sky-diffuse", type=float, help="share of attenuated sunlight scattered as skylight (0 to 1)")
+    s.add_argument("--sky-temp", type=float, help="effective IR sky temperature in K")
+    s.add_argument("--albedo", type=float, help="surface albedo (0.01 to 0.98)")
+    s.add_argument("--cave-temp", type=float, help="deep cave / lava tube temperature in K")
+    s.add_argument("--shadow-temp", type=float, help="night / permanent shadow surface temperature floor in K")
+    s.add_argument("--friction", type=float, help="soil internal friction angle in degrees (5 to 65)")
+    s.add_argument("--rf-rock", type=float, help="subsurface radio rock/ice penetration in metres")
+    s.add_argument("--surface-rgb", type=float, nargs=3, metavar=("R", "G", "B"), help="surface tint multipliers")
+    s.add_argument("--sky-rgb", type=float, nargs=3, metavar=("R", "G", "B"), help="sky color RGB (0 0 0 for airless)")
+    s.add_argument("--haze", type=float, help="aerial perspective haze density (1/m)")
+    s.add_argument("--out", help="output JSON path (default: bodies/<id>.json)")
+    s.add_argument("--json", action="store_true", help="emit JSON output")
     s = cmd("drive", drive, "Drive a roverling yourself in a 3D window.")
     world(s)
     s.add_argument("--rover", action="store_true", help="drive the rover, not a roverling")
     s.add_argument("--sun-azimuth", type=float, default=40.0)
     s = cmd("train", train, "Train a roverling policy.")
+    s.add_argument("--body", nargs="+", default=["moon"], help="one or more celestial body presets or JSON paths")
     s.add_argument("--task", choices=["nav", "explore"], default="nav")
     s.add_argument("--terrain", nargs="+", choices=kinds, default=["surface", "cave", "surface", "lola"], help="repeat a kind to weight it")
     s.add_argument("--minutes", type=float, default=14)
@@ -351,6 +479,7 @@ def build_parser():
     s.add_argument("--energy-stress", action="store_true", help="randomize cold temperatures and lower SoC with stronger energy shaping")
     s.add_argument("--out", default="runs/nav")
     s = cmd("improve", improve, "Continuously mine failures, fine-tune, tune exploration, and promote better drivers.")
+    s.add_argument("--body", default="moon", help="celestial body preset or custom JSON path")
     s.add_argument("--init", default=DEFAULT_POLICY, help="starting champion checkpoint")
     s.add_argument("--out", default="runs/improve", help="output directory for generations, ledger, and champion weights")
     s.add_argument("--generations", type=int, default=5, help="number of improvement generations to run")
@@ -379,6 +508,7 @@ def build_parser():
     s.add_argument("--shields", nargs="+", choices=["standard", "risk"], default=["standard", "risk"])
     s.add_argument("--out", default="runs/benchmark")
     s = cmd("evaluate", evaluate, "Score a policy against a classical planner on unseen maps.")
+    s.add_argument("--body", default="moon", help="celestial body preset or custom JSON path")
     s.add_argument("--policy", default=DEFAULT_POLICY)
     s.add_argument("--terrain", nargs="+", choices=kinds, default=kinds[:3])
     s.add_argument("--roverlings", type=int, default=256)
@@ -387,8 +517,9 @@ def build_parser():
     s.add_argument("--out")
     s = cmd("bench", bench, "Compare a surveyed drive log with simulated motion on a slope.")
     s.add_argument("file", help="CSV at 5 Hz with time_s,v_m_s,w_rad_s,x_m,y_m,yaw_rad")
+    s.add_argument("--body", help="celestial body preset or JSON path (supplies default gravity and soil)")
     s.add_argument("--design", help="one design JSON object")
-    s.add_argument("--gravity", type=float, default=9.80665, help="gravity in m/s²")
+    s.add_argument("--gravity", type=float, default=None, help="gravity in m/s² (default: 9.80665, or --body gravity)")
     s.add_argument("--slope", type=float, default=0.0, help="uphill grade in degrees along +X")
     s.add_argument("--out", default="bench.json", help="new JSON file for errors and tracks")
     experiment_commands(cmd)

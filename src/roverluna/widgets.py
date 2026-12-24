@@ -141,7 +141,13 @@ class MapView(Raster):
 
         height = w.ground[at]
         v = np.clip(lit(w.ground) + 0.05 * np.clip(height - np.median(height), -3, 3), 0.1, 1.0)[..., None]
-        img = (1 - v) * np.array([14.0, 14, 19]) + v * np.array([214.0, 208, 198])
+        body = getattr(self.site, "body", None)
+        hi = np.array([214.0, 208.0, 198.0])
+        if body is not None and body.id != "moon":
+            tint = np.array(body.appearance.surface_rgb, float)
+            tint = tint / max(tint.mean(), 1e-3)
+            hi = np.clip(hi * tint, 40.0, 250.0)
+        img = (1 - v) * np.array([14.0, 14, 19]) + v * hi
         self.inside = self.site.tube[at] & self.see_through
         if self.inside.any():
             v = np.clip(lit(w.F), 0.1, 1.0)[..., None]
@@ -241,7 +247,13 @@ class Slider(Widget, can_focus=True):
     value = reactive(0)
 
     class Changed(Message):
-        pass
+        def __init__(self, control):
+            super().__init__()
+            self._control = control
+
+        @property
+        def control(self):
+            return self._control
 
     def __init__(self, title, unit, values, value, hint, **kw):
         super().__init__(**kw)
@@ -261,7 +273,7 @@ class Slider(Widget, can_focus=True):
         return Text("\n").join([top.append_text(right), track, Text(self.hint(self.value), style=SOFT)])
 
     def watch_value(self):
-        self.post_message(self.Changed())
+        self.post_message(self.Changed(self))
 
     def _set(self, v):
         self.value = min(self.values, key=lambda x: (abs(x - v), x))
@@ -282,15 +294,21 @@ class Slider(Widget, can_focus=True):
     def commit(self):
         """Accept a typed number, moved to the nearest one that is allowed."""
         if self.typed:
-            typed, self.typed = int(self.typed), ""
-            self._set(typed)
+            raw, self.typed = self.typed, ""
+            try:
+                self._set(float(raw) if "." in raw or any(isinstance(v, float) for v in self.values) else int(raw))
+            except ValueError:
+                pass
             self.refresh()
 
     def on_key(self, event: events.Key):
-        if event.character and event.character.isdigit() and event.character.isascii():
+        if event.character and (event.character.isdigit() or event.character == ".") and event.character.isascii():
             event.stop()
-            self.typed = (self.typed + event.character)[-3:]
-            if len(self.typed) == len(str(self.values[-1])):
+            is_float = any(isinstance(v, float) for v in self.values)
+            if event.character == "." and (not is_float or "." in self.typed):
+                return
+            self.typed = (self.typed + event.character)[-5:]
+            if not is_float and len(self.typed) == len(str(self.values[-1])):
                 self.commit()
             self.refresh()
 
@@ -315,32 +333,108 @@ class Choice(Widget, can_focus=True):
     value = reactive(None)
 
     class Changed(Message):
-        pass
+        def __init__(self, control):
+            super().__init__()
+            self._control = control
 
-    def __init__(self, title, options, value, **kw):
+        @property
+        def control(self):
+            return self._control
+
+    def __init__(self, title, options, value, *, compact=False, **kw):
         """options is a dict of value: label."""
         super().__init__(**kw)
-        self.title, self.options = title, options
+        self.title, self.options, self.compact = title, options, compact
         self.set_reactive(Choice.value, value)
 
+    def set_options(self, options, value=None):
+        self.options = dict(options)
+        if value is not None and value in self.options:
+            self.value = value
+        elif self.value not in self.options and self.options:
+            self.value = next(iter(self.options))
+        self.refresh()
+
     def render(self):
-        on, line = self.has_focus, Text()
+        on = self.has_focus
+        if self.compact:
+            keys = list(self.options)
+            idx = keys.index(self.value) if self.value in keys else 0
+            label = self.options.get(self.value, str(self.value))
+            line = Text.assemble(
+                ("‹ " if idx > 0 else "  ", RED if on else SOFT),
+                (f" {label} ", f"bold #ffffff on {RED}" if on else f"bold {INK} on {FAINT}"),
+                (" ›" if idx < len(keys) - 1 else "  ", RED if on else SOFT),
+                (f"  {idx + 1}/{len(keys)}", SOFT),
+            )
+            return Text("\n").join([Text(self.title, style=f"bold {INK}" if on else SOFT), line])
+        line = Text()
         for v, label in self.options.items():
             style = (f"bold #ffffff on {RED}" if on else f"bold {INK} on {FAINT}") if v == self.value else SOFT
             line.append(f" {label} ", style).append(" ")
         return Text("\n").join([Text(self.title, style=f"bold {INK}" if on else SOFT), line])
 
     def watch_value(self):
-        self.post_message(self.Changed())
+        self.post_message(self.Changed(self))
 
     def action_nudge(self, step):
         names = list(self.options)
-        self.value = names[min(max(names.index(self.value) + step, 0), len(names) - 1)]
+        if not names:
+            return
+        i = (names.index(self.value) if self.value in names else 0) + step
+        self.value = names[min(max(i, 0), len(names) - 1)]
 
     def on_click(self, event: events.Click):
+        if self.compact:
+            if event.y == 1:
+                self.action_nudge(-1 if event.x < 3 else 1)
+            return
         at = 0
         for v, label in self.options.items():
             at += len(label) + 3
             if event.y == 1 and event.x < at:
                 self.value = v
                 return
+
+
+class TextLine(Widget, can_focus=True):
+    """A compact single-line text field matching Slider and Choice styling."""
+
+    DEFAULT_CSS = "TextLine { height: 3; }"
+    value = reactive("")
+
+    class Changed(Message):
+        def __init__(self, control):
+            super().__init__()
+            self._control = control
+
+        @property
+        def control(self):
+            return self._control
+
+    def __init__(self, title, value="", placeholder="", max_len=48, **kw):
+        super().__init__(**kw)
+        self.title, self.placeholder, self.max_len = title, placeholder, max_len
+        self.set_reactive(TextLine.value, value)
+
+    def render(self):
+        on = self.has_focus
+        body = Text(self.value or self.placeholder, style=(f"bold {INK}" if on else INK) if self.value else FAINT)
+        if on:
+            body.append("▏", RED)
+        return Text("\n").join([Text(self.title, style=f"bold {INK}" if on else SOFT), Text.assemble(("▌ " if on else "  ", RED), body)])
+
+    def watch_value(self):
+        self.post_message(self.Changed(self))
+
+    def on_key(self, event: events.Key):
+        if event.key == "backspace":
+            self.value = self.value[:-1]
+        elif event.key == "ctrl+u":
+            self.value = ""
+        elif event.is_printable and event.character and len(self.value) < self.max_len:
+            self.value += event.character
+        else:
+            return
+        event.stop()
+        self.refresh()

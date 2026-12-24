@@ -21,12 +21,12 @@ N_EXPLORE = CROP * CROP
 ROVERLING_WEIGHT = 8.33 * 1.62  # N
 
 
-def make_maps(kinds, count, seed, dmin=0.0, dmax=1.0, n=512):
+def make_maps(kinds, count, seed, dmin=0.0, dmax=1.0, n=512, body=None):
     """`count` maps, cycling through kinds, with difficulty rising along the list."""
     out, diff = [], []
     for i in range(count):
         d = dmin + (dmax - dmin) * (i // len(kinds)) / max((count - 1) // len(kinds), 1)
-        out.append(make_world(kinds[i % len(kinds)], seed + i, d, n))
+        out.append(make_world(kinds[i % len(kinds)], seed + i, d, n, body=body))
         diff.append(d)
     return out, np.array(diff, np.float32)
 
@@ -50,16 +50,20 @@ class RoverlingEnv:
     """
 
     def __init__(self, worlds, difficulty, nenv, task="nav", seed=0, noise=1.0, randomize=0.3, episode_s=60.0, auto_reset=True,
-                 shielded=0.0, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None, hard_share=0.35):
+                 shielded=0.0, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None, hard_share=0.35, body=None):
         if task not in ("nav", "explore"):
             raise ValueError(f"unknown task {task!r}: use nav or explore")
+        from .bodies import resolve_body
+
+        self.body = resolve_body(body if body is not None else getattr(worlds[0], "body_id", "moon"))
         self.task, self.nenv, self.randomize, self.auto_reset = task, nenv, randomize, auto_reset
         self.waypoint_mix, self.shield_penalty, self.energy_stress = float(waypoint_mix), float(shield_penalty), bool(energy_stress)
         self.hard_share = float(hard_share)
-        self.sim = Sim(build_scene(False, 1), worlds, nenv, seed=seed)
+        self.sim = Sim(build_scene(False, 1, gravity=self.body.gravity_m_s2), worlds, nenv, seed=seed, body=self.body)
+        self.roverling_weight = float(self.sim.masses[0]) * self.body.gravity_m_s2
         dev = self.device = self.sim.tdev
         self.gen = torch.Generator(dev).manual_seed(seed)
-        self.power = PowerSystem(self.sim, bounce_rays=2)
+        self.power = PowerSystem(self.sim, bounce_rays=2, body=self.body)
         self.onboard = Onboard(self.sim, noise, self.gen)
         self.difficulty = torch.tensor(difficulty, device=dev)
         self.level = 1.0
@@ -72,7 +76,7 @@ class RoverlingEnv:
         z = lambda *s, **k: torch.zeros(nenv, *s, device=dev, **k)
         # The first `shielded` share of roverlings trains with the safety layer in the loop, so the policy
         # learns how the layer behaves and does not fight it.
-        self.shield = SafetyShield((nenv,), self.onboard.dirs, self.onboard.mount[0], self.sim.control_dt, dev)
+        self.shield = SafetyShield((nenv,), self.onboard.dirs, self.onboard.mount[0], self.sim.control_dt, dev, gravity=self.body.gravity_m_s2)
         self.has_shield = torch.arange(nenv, device=dev) < shielded * nenv
         self.steps, self.goal_idx, self.goals_hit = z(dtype=torch.long), z(dtype=torch.long), z(dtype=torch.long)
         self.last_action, self.pending, self.cmd = z(2), z(2), z(2)
@@ -292,7 +296,7 @@ class RoverlingEnv:
         tipped, stuck = tilt > 0.96, self.stuck_t > 15.0
         dead = self.power.dead[:, 0]
         reached = (dist < 0.6) & (self.task == "nav")
-        hard_bump = s.bump[:, 0] > 2.5 * ROVERLING_WEIGHT
+        hard_bump = s.bump[:, 0] > 2.5 * self.roverling_weight
 
         elec_w = (s.motor_energy[:, 0] / s.control_dt + self.power.internal_loss_w[:, 0]).clamp(max=60)
         e_coeff = 0.0020 if self.energy_stress else 0.0008
@@ -342,9 +346,9 @@ class GymRoverling(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self, kind="surface", seed=0, difficulty=0.4, task="nav", n_maps=4):
-        maps, diff = make_maps([kind], n_maps, seed, difficulty, difficulty)
-        self.env = RoverlingEnv(maps, diff, 1, task, seed, auto_reset=False)
+    def __init__(self, kind="surface", seed=0, difficulty=0.4, task="nav", n_maps=4, body=None):
+        maps, diff = make_maps([kind], n_maps, seed, difficulty, difficulty, body=body)
+        self.env = RoverlingEnv(maps, diff, 1, task, seed, auto_reset=False, body=body)
         self.observation_space = gym.spaces.Box(-5, 5, (self.env.n_obs,), np.float32)
         self.action_space = gym.spaces.Box(-1, 1, (2,), np.float32)
 

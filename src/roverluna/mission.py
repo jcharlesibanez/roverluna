@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from scipy.ndimage import gaussian_filter, map_coordinates
 
+from .bodies import resolve_body
 from .coordinator import assignments
 from .coverage import Coverage, Delivery
 from .design import Design
@@ -60,8 +61,9 @@ class Mission:
     """Runs `nenv` copies of a mission at once, one per world, each with its own rover and roverlings."""
 
     def __init__(self, worlds, starts, policy, n_roverlings=4, coordinate=True, sun=None, soc=1.0, seed=0, record=False, drive_out=3.0, depth_w=None,
-                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None):
+                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None, body=None):
         self.design = design or Design(strategy="shared" if coordinate else "independent")
+        self.body = resolve_body(body if body is not None else getattr(worlds[0], "body_id", "moon"))
         self.explorer = explorer or ExplorerConfig()
         self.deadline_s = deadline_s
         coordinate = self.design.strategy != "independent"
@@ -72,17 +74,17 @@ class Mission:
             self.directives = directives
             self.cave_only = (directives.knobs.scope == "cave_only") and has_cave
         else:
-            self.cave_only = (worlds[0].name.startswith("deep-cave") if cave_only is None else bool(cave_only)) and has_cave
+            self.cave_only = ("deep-cave" in worlds[0].name if cave_only is None else bool(cave_only)) and has_cave
             self.directives = MissionDirectives(knobs=PolicyKnobs(scope="cave_only" if self.cave_only else "all"))
         if self.policy is not None and hasattr(self.policy, "reset_state"):
             self.policy.reset_state()
         self.world = worlds[0]
-        self.sim = Sim(build_scene(True, n_roverlings, scout=self.design.scout()), worlds, self.M, seed=seed)
+        self.sim = Sim(build_scene(True, n_roverlings, scout=self.design.scout(), gravity=self.body.gravity_m_s2), worlds, self.M, seed=seed, body=self.body)
         dev = self.dev = self.sim.tdev
         self.starts = torch.tensor(np.stack(starts), device=dev)
         idx = torch.arange(self.M, device=dev)
         self.sim.reset(idx, idx, self.starts, under=torch.zeros(self.M, dtype=torch.bool, device=dev))
-        self.power = PowerSystem(self.sim, 4)
+        self.power = PowerSystem(self.sim, 4, body=self.body)
         self.power.reset(idx, soc)
         self.power.wh[:, 0] = self.power.capacity[0]
         if sun is not None:
@@ -92,7 +94,10 @@ class Mission:
         self.onboard.reset(idx)
         B = self.M * n_roverlings
         self.map = TwoLevelMap(B, worlds[0].size, dev)
-        self.shield = SafetyShield((B,), self.onboard.dirs, self.onboard.mount[1], self.sim.control_dt, dev)
+        self.shield = SafetyShield((B,), self.onboard.dirs, self.onboard.mount[1], self.sim.control_dt, dev, gravity=self.body.gravity_m_s2)
+        self.radio_rock = float(self.body.terrain.rf_rock_penetration_m)
+        self.lit_threshold = max(3.0, 0.08 * self.body.solar_flux_w_m2)
+        self.lamp_threshold = min(5.0, max(0.5, 0.25 * self.body.solar_flux_w_m2))
         self.phase = torch.zeros(self.M, dtype=torch.long, device=dev)
         self.phase_t = torch.zeros(self.M, device=dev)
         self.park = self.starts[:, :2] + drive_out * torch.stack([torch.cos(self.starts[:, 2]), torch.sin(self.starts[:, 2])], 1)
@@ -168,7 +173,7 @@ class Mission:
 
     def _radio(self, route=None):
         """Exchange maps and archive only observations that reached a live carrier."""
-        link, groups, connected = network([self], RADIO_ROCK) if route is None else route
+        link, groups, connected = network([self], self.radio_rock) if route is None else route
         self.links = link
         self.with_rover = connected[:, 1:].flatten()
         self.delivery.collect(self.map, self.with_rover)
@@ -400,7 +405,7 @@ class Mission:
             w_offset = s.scene.specs[0].n_wheels
             scout_slip = s.wheel_state[:, w_offset:, 1].abs().view(M, K, -1).mean(-1).flatten()
             fric = torch.maximum((scout_slip - 0.35).clamp(0.0, 1.0), 0.7 * touched.float())
-            lit_now = (f.light > 100.0).float()
+            lit_now = (f.light > self.lit_threshold).float()
             self.map.mark_experience(f.position, away & ~self.charging, fric, lit_now)
         scout_soc = self.power.soc[:, 1:]
         scout_temp = self.power.temp[:, 1:]
@@ -422,7 +427,7 @@ class Mission:
         radio_tx[:, 0] = exploring & self.links[:, 0, 1:].any(1)
         radio_tx[:, 1:] = (away & (self.with_rover | self.relay)).view(M, K)
         self.power.step(
-            lamp_on=(self.power.light < 5.0) & (torch.arange(K + 1, device=self.dev) > 0) & exploring[:, None],
+            lamp_on=(self.power.light < self.lamp_threshold) & (torch.arange(K + 1, device=self.dev) > 0) & exploring[:, None],
             radio_tx=radio_tx, stowed=stowed, charge_heat_w=charge_heat,
         )
         obs_load = self.power.load_w[:, 1:].flatten().clamp(5.0, 60.0)
@@ -485,7 +490,8 @@ class Mission:
         n = lambda v: v[0].cpu().numpy().copy()
         return dict(qpos=n(self.sim.qpos), t=self.t * self.sim.control_dt, phase=int(self.phase[0]), pos=n(p), yaw=n(yaw_of(q)), soc=n(self.power.soc),
                     solar=n(self.power.solar_w), light=n(self.power.light), links=n(self.links), area=float(self.team_area()[0]),
-                    explored=self.explored, status=self._status(), observations=self.notes.recent(self.t * self.sim.control_dt))
+                    explored=self.explored, status=self._status(), observations=self.notes.recent(self.t * self.sim.control_dt),
+                    body=self.body.name, body_id=self.body.id)
 
     def seen_by(self):
         """Map of who saw each cell first-hand: 0 for nobody, else the roverling's number."""
@@ -503,7 +509,7 @@ class Mission:
         share = lambda v: [None if x != x else round(100 * float(x), 1) for x in v]
         every, _, cave = self.coverage(self.map)
         delivery = Delivery.scores([self.delivery])
-        return dict(observations=self.notes.events, directives=self.directive_ctrl.status(),
+        return dict(body=self.body.summary(), observations=self.notes.events, directives=self.directive_ctrl.status(),
                     recovered_percent=share(delivery["recovered_pct"] / 100),
                     recovered_cave_percent=share(delivery["recovered_cave_pct"] / 100),
                     verified_percent=share(delivery["verified_pct"] / 100),

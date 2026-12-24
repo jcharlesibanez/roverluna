@@ -49,7 +49,7 @@ def episode_scores(env, driver, on_reset, seconds):
 def make_driver(name, env, policy=None, shield=True):
     """name: 'policy', 'planner' (lidar map, route planning, pure pursuit) or 'straight' (no perception)."""
     dev, n = env.device, env.nenv
-    guard = SafetyShield((n,), env.onboard.dirs, env.onboard.mount[0], env.sim.control_dt, dev)
+    guard = SafetyShield((n,), env.onboard.dirs, env.onboard.mount[0], env.sim.control_dt, dev, gravity=env.body.gravity_m_s2)
     lmap = LidarMap(n, env.size, dev) if name == "planner" else None
     nav = Navigator(lmap) if lmap else None
     scale = torch.tensor([MAX_V, MAX_W], device=dev)
@@ -83,16 +83,16 @@ def make_driver(name, env, policy=None, shield=True):
     return drive, reset
 
 
-def compare(policy, kinds=("surface", "cave", "lola"), n=256, maps=12, seconds=120, dmin=0.4, drivers=None):
+def compare(policy, kinds=("surface", "cave", "lola"), n=256, maps=12, seconds=120, dmin=0.4, drivers=None, body=None):
     """Return a list of result rows: one per terrain kind and driver, on the same maps and starting points."""
     rows = []
     drivers = drivers or [("policy", True), ("policy", False), ("planner", True), ("straight", True)]
     for kind in kinds:
-        worlds, diff = make_maps([kind], maps, EVAL_SEED, dmin, 1.0)
+        worlds, diff = make_maps([kind], maps, EVAL_SEED, dmin, 1.0, body=body)
         for name, shield in drivers:
             if name == "policy" and policy is None:
                 continue
-            env = RoverlingEnv(worlds, diff, n, "nav", seed=7)
+            env = RoverlingEnv(worlds, diff, n, "nav", seed=7, body=body)
             drive, reset = make_driver(name, env, policy, shield)
             r = episode_scores(env, drive, reset, seconds)
             tries = r["goals"] + r["tipped"] + r["stuck"] + r["out"] + r["dead"] + r["broken"]
@@ -105,16 +105,16 @@ def compare(policy, kinds=("surface", "cave", "lola"), n=256, maps=12, seconds=1
     return rows
 
 
-def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seconds=100, dmin=0.3):
+def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seconds=100, dmin=0.3, body=None):
     """Ground seen by a lone roverling: the end-to-end exploration policy, against frontier planning with the nav policy."""
     from .mapping import choose_frontiers, descend, lookahead, travel_cost
     from .sensors import features
 
     rows, scale = [], None
     for kind in kinds:
-        worlds, diff = make_maps([kind], maps, EVAL_SEED + 500, dmin, 0.8)
+        worlds, diff = make_maps([kind], maps, EVAL_SEED + 500, dmin, 0.8, body=body)
         for name in ("learned", "frontier"):
-            env = RoverlingEnv(worlds, diff, n, "explore", seed=11, episode_s=1e6, auto_reset=False, shielded=1.0)
+            env = RoverlingEnv(worlds, diff, n, "explore", seed=11, episode_s=1e6, auto_reset=False, shielded=1.0, body=body)
             dev = env.device
             scale = torch.tensor([MAX_V, MAX_W], device=dev)
             obs, alive = env.reset(), torch.ones(n, dtype=torch.bool, device=dev)

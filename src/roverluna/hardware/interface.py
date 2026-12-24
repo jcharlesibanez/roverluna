@@ -48,7 +48,8 @@ def cloud_to_beams(points: np.ndarray) -> np.ndarray:
 class SimRobot:
     """One simulated roverling behind the hardware interface, for rehearsing a deployment."""
 
-    def __init__(self, world, start, noise=1.0, seed=0, *, design=None, gravity=1.62):
+    def __init__(self, world, start, noise=1.0, seed=0, *, design=None, gravity=1.62, body=None):
+        from ..bodies import resolve_body
         from ..physics import Sim
         from ..power import PowerSystem
         from ..robots import build_scene
@@ -56,12 +57,14 @@ class SimRobot:
 
         from ..design import Design, number
 
+        b = resolve_body(body) if body is not None else None
+        g = b.gravity_m_s2 if (b is not None and gravity is None) else gravity
         design = design or Design(noise=noise)
         scene = build_scene(scout=design.scout())
-        scene.model.opt.gravity[2] = -number(gravity, "gravity", 0.1, 12)
-        self.sim = Sim(scene, [world], 1, seed=seed)
+        scene.model.opt.gravity[2] = -number(g, "gravity", 0.05, 25)
+        self.sim = Sim(scene, [world], 1, seed=seed, body=b)
         self.sim.reset([0], [0], torch.as_tensor(start, dtype=torch.float32).reshape(1, 3))
-        self.power = PowerSystem(self.sim)
+        self.power = PowerSystem(self.sim, body=b)
         generator = torch.Generator(self.sim.tdev).manual_seed(seed)
         self.onboard = Onboard(self.sim, design.noise, generator, design.drift, design.lidar_m)
         self.onboard.reset(torch.tensor([0], device=self.sim.tdev))

@@ -31,9 +31,12 @@ def headline(row):
 
 
 class Panel:
-    def __init__(self, world: World, K, scale=1.0, window=None):
+    def __init__(self, world: World, K, scale=1.0, window=None, body=None):
         """window is an optional (x, y, span) in metres to zoom the map to."""
+        from .bodies import resolve_body
+
         self.K, self.scale, self.world = K, scale, world
+        self.body = resolve_body(body if body is not None else getattr(world, "body_id", "moon"))
         self.x0, self.y0, self.span = window or (0.0, 0.0, world.size)
         p = lambda s: max(int(round(s * scale)), 1)
         self.p, self.w, self.h = p, p(WIDTH), p(HEIGHT)
@@ -46,7 +49,9 @@ class Panel:
         px = lambda v, r, n: np.minimum((v / r).astype(int), n - 1)
         n = world.S.shape[0]
         ground = shade[np.ix_(px(self.iy, world.res, n), px(self.ix, world.res, n))]
-        self.ground = np.repeat(ground[..., None], 3, 2)
+        tint = np.array(self.body.appearance.surface_rgb, float)
+        tint = tint / max(tint.mean(), 1e-3)
+        self.ground = np.clip(ground[..., None] * tint[None, None, :], 0, 255)
 
     def row_at(self, y):
         """Which robot's row is at height y (panel pixels), or None."""

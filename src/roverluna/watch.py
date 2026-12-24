@@ -39,8 +39,11 @@ def blend(model, a, b, t):
 class Show:
     """A running mission and the camera on it. Knows nothing about windows, so it can be tested without one."""
 
-    def __init__(self, policy, terrain="cave", seed=0, difficulty=0.4, n_roverlings=4, coordinate=True, charge=1.0, sun_elevation=12.0, speed=4, size=64, cave_only=None, directives=None):
+    def __init__(self, policy, terrain="cave", seed=0, difficulty=0.4, n_roverlings=4, coordinate=True, charge=1.0, sun_elevation=12.0, speed=4, size=64, cave_only=None, directives=None, body=None):
+        from .bodies import resolve_body
+
         self.policy, self.terrain, self.difficulty, self.size = policy, terrain, difficulty, size
+        self.body = resolve_body(body)
         self.n, self.coordinate, self.charge, self.sun_elevation, self.cave_only, self.directives = n_roverlings, coordinate, charge, sun_elevation, cave_only, directives
         self.speed, self.paused = speed, False
         self.focus, self.mode = 0, "auto"  # auto, follow or above
@@ -50,11 +53,11 @@ class Show:
 
     def load(self, seed):
         self.seed = seed
-        self.world, start = mission_world(self.terrain, seed, self.difficulty, self.size)
+        self.world, start = mission_world(self.terrain, seed, self.difficulty, self.size, body=self.body)
         self.sun = direction(np.degrees(start[2]) + 140, self.sun_elevation)
-        self.mission = Mission([self.world], [start], self.policy, self.n, self.coordinate, self.sun, self.charge, seed, cave_only=self.cave_only, directives=self.directives)
+        self.mission = Mission([self.world], [start], self.policy, self.n, self.coordinate, self.sun, self.charge, seed, cave_only=self.cave_only, directives=self.directives, body=self.body)
         self.journal = Journal(self.world.name)
-        self.renderer, self.panel = Renderer(self.mission.sim.scene, self.world), None
+        self.renderer, self.panel = Renderer(self.mission.sim.scene, self.world, body=self.body), None
         self.trails = deque(maxlen=400)
         self.mission.step()
         self.now = self.before = self.mission.snapshot()
@@ -126,7 +129,7 @@ class Show:
     def draw_panel(self, height):
         scale = height / HEIGHT
         if self.panel is None or self.panel.scale != scale:
-            self.panel = Panel(self.world, self.n, scale)
+            self.panel = Panel(self.world, self.n, scale, body=self.body)
         trails = np.array(self.trails) if self.trails else np.zeros((0, self.n + 1, 2))
         return self.panel.draw(self.now, self.seen, trails, self.focus)
 
@@ -138,7 +141,7 @@ class Show:
             who += " (automatic camera)"
         if self.journal.error:
             return f"Observation log unavailable · {self.journal.error}"
-        return f"{who}    {'Paused' if self.paused else f'{self.speed}x speed'}    {self.world.name}"
+        return f"{who}    {'Paused' if self.paused else f'{self.speed}x speed'}    {self.body.name} · {self.world.name}"
 
     def key(self, name):
         """Act on a key. Returns False for keys it does not know."""

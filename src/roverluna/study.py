@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from .bodies import resolve_body
 from .design import Design, Requirements, check_keys, number, parse
 from .fleet import PALETTE, SIZES, Fleet, Rover
 from .planning import SCHEMA, deployment
@@ -41,6 +42,7 @@ class Case:
     counts: list
     inputs: dict
     planned: bool
+    body: object = None
 
     def simulate(self, policy, design):
         import torch
@@ -49,9 +51,9 @@ class Case:
 
         c = self.inputs
         sun = direction(np.degrees(self.starts[0, 2]) + 140, c["sun_elevation"])
-        options = dict(design=design, sun=sun, soc=c["charge"], deadline_s=c["seconds"])
+        options = dict(design=design, sun=sun, soc=c["charge"], deadline_s=c["seconds"], body=self.body)
         if self.planned:
-            site = SimpleNamespace(world=self.world, seed=c["seed"], tube=self.world.hole > 0.5)
+            site = SimpleNamespace(world=self.world, seed=c["seed"], tube=self.world.hole > 0.5, body=self.body)
             rovers = [Rover(x, y, color, design.roverlings or count)
                       for (x, y, _), count, color in zip(self.starts, self.counts, PALETTE)]
             fleet = Fleet(site, rovers, policy, **options)
@@ -67,11 +69,12 @@ class Case:
 
 class Study:
     def __init__(self, spec):
-        check_keys(spec, ("schema", "plan", "seed", "trials", "terrain", "size", "seconds", "difficulty",
+        check_keys(spec, ("schema", "plan", "body", "seed", "trials", "terrain", "size", "seconds", "difficulty",
                           "sun_elevation", "charge", "soil_spread", "failure", "requirements", "designs"), "study")
         if spec.get("schema") != STUDY:
             raise ValueError(f"Expected {STUDY} or an exported surface plan")
         self.spec = spec
+        self.body = resolve_body(spec.get("body", "moon"))
         self.trials = number(spec.get("trials", 1), "trials", 1, 10000, True)
         self.seed = number(spec.get("seed", 17), "seed", 0, 2**31 - 500000, True)
         self.plan = spec.get("plan")
@@ -120,15 +123,15 @@ class Study:
     def case(self, trial):
         seed = self.seed + trial - 1
         rng = np.random.default_rng(seed)
-        c = dict(seed=seed, seconds=self.seconds, soil_spread=self.spread, terrain=self.terrain,
+        c = dict(seed=seed, seconds=self.seconds, soil_spread=self.spread, terrain=self.terrain, body=self.body.id,
                  **{k: rng.uniform(*r) for k, r in self.ranges.items()})
         if self.plan is not None:
             w, starts = self.world, self.starts
         else:
-            w, start = mission_world(self.terrain, seed, c["difficulty"], self.size)
+            w, start = mission_world(self.terrain, seed, c["difficulty"], self.size, body=self.body)
             starts = np.array([start])
         c.update(world=w.name, terrain_sha256=terrain_digest(w), starts=starts.tolist(), size_m=w.size)
-        return Case(w, starts, self.counts, c, self.plan is not None)
+        return Case(w, starts, self.counts, c, self.plan is not None, body=self.body)
 
 
 def expand_sweep(data):
@@ -156,7 +159,7 @@ def read_study(data):
     if isinstance(data, dict) and data.get("schema") == SCHEMA:
         plan = {k: v for k, v in data.items() if k not in ("preview", "study")}
         options = data.get("study", {})
-        check_keys(options, ("trials", "seed", "requirements", "designs", "failure", "charge",
+        check_keys(options, ("trials", "seed", "body", "requirements", "designs", "failure", "charge",
                              "soil_spread", "sun_elevation"), "planner study")
         data = dict(schema=STUDY, plan=plan, **options)
     if isinstance(data, dict) and "sweep" in data:

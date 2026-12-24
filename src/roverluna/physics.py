@@ -17,6 +17,7 @@ import torch
 import warp as wp
 
 from . import field
+from .bodies import resolve_body
 from .field import Terrain, floor_normal, ground
 from .robots import Scene
 from .terrain import World
@@ -33,7 +34,7 @@ wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
 @wp.kernel
 def wheel_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dtype=wp.int32), geom: wp.array(dtype=wp.vec3),
-                 root: wp.array(dtype=wp.int32), soil: wp.array2d(dtype=wp.float32), dt: float,
+                 root: wp.array(dtype=wp.int32), soil: wp.array2d(dtype=wp.float32), dt: float, rock_stiffen: float,
                  xpos: wp.array2d(dtype=wp.vec3), xquat: wp.array2d(dtype=wp.quat), com: wp.array2d(dtype=wp.vec3),
                  cvel: wp.array2d(dtype=wp.spatial_vector), xipos: wp.array2d(dtype=wp.vec3),
                  shear: wp.array2d(dtype=wp.vec2), dig: wp.array2d(dtype=wp.float32),
@@ -84,7 +85,7 @@ def wheel_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dt
                 continue
             nrm = floor_normal(t, m, P + wp.vec3(0.0, 0.0, 0.5 * r))
             z = wp.min(z * nrm[2], 0.5 * r)
-            stiff = (kc / width + kphi) * (1.0 + float(ROCK_STIFFEN) * rock)
+            stiff = (kc / width + kphi) * (1.0 + rock_stiffen * rock)
             sig = stiff * z
             # Soil does not spring back, so the trailing side of a rolling wheel is unloaded.
             if sa * v_fwd < 0.0:
@@ -183,10 +184,13 @@ def motor_kernel(dof: wp.array(dtype=wp.int32), act: wp.array(dtype=wp.int32), r
 class Sim:
     """`nenv` copies of a scene, each on one of the given maps, stepped together on the GPU."""
 
-    def __init__(self, scene: Scene, worlds: list[World], nenv: int, control_dt=0.2, device=None, seed=0):
+    def __init__(self, scene: Scene, worlds: list[World], nenv: int, control_dt=0.2, device=None, seed=0, body=None):
         if nenv < 1 or not worlds:
             raise ValueError("need at least one environment and one world")
         self.scene, self.worlds, self.nenv, self.seed = scene, worlds, nenv, seed
+        self.body = resolve_body(body)
+        self.gravity = abs(float(scene.model.opt.gravity[2]))
+        self.rock_stiffen = float(self.body.soil.rock_stiffen)
         self.nrob = len(scene.names)
         self.device = device or ("cuda:0" if wp.is_cuda_available() else "cpu")
         self.tdev = torch.device(self.device)
@@ -261,7 +265,7 @@ class Sim:
         idx = slice(None) if envs is None else envs
         n = self.nenv if envs is None else len(envs)
         u = lambda: 1 + spread * (2 * torch.rand(n, device=self.tdev, generator=rng) - 1)
-        s = SOIL
+        s = self.body.soil.as_physics_dict()
         self.soil[idx] = torch.stack([s["kc"] * u(), s["kphi"] * u(), s["c"] * u(), torch.tan(torch.deg2rad(s["phi"] * (1 + 0.35 * (u() - 1)))),
                                       s["K"] * u(), s["dig"] * u()], 1)
 
@@ -342,7 +346,7 @@ class Sim:
     def _substep(self):
         m, d = self.m, self.d
         mjw.step1(m, d)
-        wp.launch(wheel_kernel, (self.nenv, self.nwheel), [self.terrain, self._map, self.w_body, self.w_geom, self.w_root, self._soil, self.dt,
+        wp.launch(wheel_kernel, (self.nenv, self.nwheel), [self.terrain, self._map, self.w_body, self.w_geom, self.w_root, self._soil, self.dt, self.rock_stiffen,
                   d.xpos, d.xquat, d.subtree_com, d.cvel, d.xipos, self._shear, self._dig], [d.xfrc_applied, self._tele])
         wp.launch(hull_kernel, (self.nenv, self.nrob), [self.terrain, self._map, self.h_body, self.h_start, self.h_pts, self.h_mass, self.h_rad, self.nrob,
                   self._active, d.xpos, d.xquat, d.subtree_com, d.cvel, d.xipos], [d.xfrc_applied, self._bump])
@@ -406,7 +410,8 @@ class Sim:
         with wp.ScopedDevice(self.device):
             a, b = wp.zeros(shape), wp.zeros(shape)
             wp.launch(field.light_kernel, shape, [self.terrain, self._map, w3(pos), w3(nrm), w3(sun), wp.from_torch(flux.contiguous()),
-                      bounce_rays, self._light_seed, wp.from_torch(bodies, dtype=wp.vec4), nrob, wp.from_torch(own, dtype=wp.int32)], [a, b])
+                      bounce_rays, self._light_seed, wp.from_torch(bodies, dtype=wp.vec4), nrob, wp.from_torch(own, dtype=wp.int32),
+                      float(self.body.thermal.albedo)], [a, b])
         return wp.to_torch(a), wp.to_torch(b)
 
     def lidar(self, origin, quat, dirs, max_range):

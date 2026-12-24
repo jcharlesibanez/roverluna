@@ -40,6 +40,7 @@ TITLES = {
     "events": "Inspect robot events",
     "compare": "Compare two experiments",
     "plan": "Plan a deployment in the browser",
+    "body": "Inspect or design a celestial body",
     "train": "Train a driver",
     "improve": "Continuously improve a driver",
     "benchmark": "Compare exploration drivers",
