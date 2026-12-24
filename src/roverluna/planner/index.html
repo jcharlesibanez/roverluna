@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Roverluna · Lunar mission planner</title>
+<style>{{style.css}}</style>
+</head>
+<body>
+<header>
+  <svg width="36" height="36" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <circle cx="20" cy="20" r="14" stroke="#c4ff96" stroke-width="2"/>
+    <path d="M3 29L18 14l6 7 7-6 6 5-13 5-6-5Z" fill="#c4ff96"/>
+    <circle cx="30" cy="8" r="3.5" fill="#c4ff96" stroke="#101416"/>
+  </svg>
+  <strong>Roverluna</strong><span class="divider"></span><span class="subtitle">Mission planner</span>
+  <div class="spacer"></div>
+  <input hidden id="file" type="file" accept=".json">
+  <button id="load">Import plan or results</button>
+  <button id="save"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.5" fill="none"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>Export JSON</button>
+</header>
+<main>
+  <section id="map" aria-label="Interactive lunar surface">
+    <canvas id="terrain"></canvas><canvas id="overlay"></canvas>
+    <div class="top">
+      <div class="location">
+        <div class="eyebrow" id="source"></div>
+        <select id="site" aria-label="Terrain"></select>
+        <div id="coords"></div>
+      </div>
+      <div class="switch"><button id="plain" class="active">Surface</button><button id="slope">Slope</button></div>
+    </div>
+    <div id="key" hidden><b></b> 0°　 15°　 30°+</div>
+    <div class="tools">
+      <button id="tilt" title="Switch view">2D</button>
+      <button id="plus" aria-label="Zoom in">+</button>
+      <button id="minus" aria-label="Zoom out">−</button>
+      <button id="home" aria-label="Reset view" title="Reset view">⌖</button>
+    </div>
+    <div id="notice" role="status"></div>
+    <div class="bottom">
+      <div><div id="ruler"></div><span id="cursor">64 × 64 m</span></div>
+      <div id="hint">Drag to pan · Scroll to zoom</div>
+    </div>
+  </section>
+  <aside>
+    <div class="panel">
+      <div class="row"><h1>Deployment</h1><button id="add">＋ Carrier</button></div>
+      <p id="help">Select a carrier, then click the map to move it.</p>
+      <div id="fleet"></div>
+      <div class="row settings"><label for="duration">Survey duration</label>
+        <select id="duration"><option value="60">1 min</option><option value="180" selected>3 min</option><option value="360">6 min</option><option value="600">10 min</option></select>
+      </div>
+      <details id="study">
+        <summary>Physics study</summary>
+        <p>Set success criteria for the whole fleet. The physics run includes unloading and measures reachable ground delivered to a carrier.</p>
+        <div id="imported" hidden>
+          <p>Using the complete imported physics settings, including any custom designs or faults.</p>
+          <details><summary>View settings</summary><pre id="advanced"></pre></details>
+          <button id="simplify">Replace with form settings</button>
+        </div>
+        <div id="simple">
+        <div class="row settings"><label for="target">Recovered (%)</label><input id="target" type="number" min="0" max="100" value="10"></div>
+        <div class="row settings"><label for="reserve">Final reserve (%)</label><input id="reserve" type="number" min="0" max="100" value="15"></div>
+        <div class="row settings"><label for="trials">Trials</label><input id="trials" type="number" min="1" max="10000" value="3"></div>
+        <div class="row settings"><label for="radio">Radio range (m)</label><input id="radio" type="number" min="0" max="10000" value="60"></div>
+        <div class="row settings"><label for="strategy">Coordination</label><select id="strategy">
+          <option value="shared">Shared</option><option value="resilient">Resilient</option>
+          <option value="independent">Independent</option><option value="compare">Shared vs resilient</option>
+        </select></div>
+        <label><input id="return" type="checkbox"> Require all scouts home</label>
+        <p>Zero losses allowed. Requiring return schedules recall for the last third. Trials vary sensor and lighting noise on this terrain.</p>
+        </div>
+        <button hidden id="evaluate">Evaluate deployment</button>
+        <p id="evaluation" role="status"></p>
+        <p>Export JSON, then run in the download directory with Roverluna installed.</p>
+        <code id="command"></code>
+        <p>Import results.json to restore the deployment and inspect measured outcomes.</p>
+        <div id="outcomes" aria-live="polite"></div>
+      </details>
+      <details id="history"><summary>Completed surveys</summary><div id="runs"></div></details>
+    </div>
+    <section class="controls">
+      <div class="row"><span class="eyebrow" id="state">Ready</span><span id="clock">00:00</span></div>
+      <progress id="progress" value="0" max="180"></progress>
+      <div class="metrics">
+        <div><small>Surveyed</small><strong id="area">0 m²</strong></div>
+        <div><small>Coverage</small><strong id="percent">0%</strong></div>
+        <div><small>Travel</small><strong id="travel">0 m</strong></div>
+      </div>
+      <div class="row actions"><button id="go"></button><button id="reset" title="Edit deployment" aria-label="Reset survey">↺</button>
+        <select id="speed" aria-label="Playback speed"><option>1×</option><option>4×</option><option selected>10×</option><option>30×</option></select>
+      </div>
+      <details><summary>CPU preview · Model assumptions</summary><p>0.5 m grid, 0.5 m/s, 2.5 m circular scans, perfect shared maps. Coverage counts each scanned cell once across the whole site. No sensor occlusion, collisions, power or radio model. Use Physics study to evaluate this fleet.</p><p id="provenance"></p></details>
+    </section>
+  </aside>
+</main>
+<script>const sites={{sites}};</script>
+<script>{{explore.js}}</script>
+<script>{{view.js}}</script>
+<script>{{editor.js}}</script>
+</body></html>

@@ -1,0 +1,24 @@
+{
+  "schema": "roverluna.batch.v1",
+  "studies": [
+    {
+      "schema": "roverluna.study.v1",
+      "size": 32,
+      "seconds": 40,
+      "seed": 5,
+      "difficulty": 0.1,
+      "requirements": {"recovered_pct": 2, "reserve_pct": 15},
+      "designs": [{"name": "Scout", "roverlings": 1}],
+      "sweep": {"radio_m": [60, 0]}
+    },
+    {
+      "schema": "roverluna.study.v1",
+      "size": 32,
+      "seconds": 40,
+      "seed": 5,
+      "difficulty": 0.1,
+      "requirements": {"recovered_pct": 2, "reserve_pct": 15},
+      "designs": [{"name": "Short-range lidar", "roverlings": 1, "lidar_m": 4}]
+    }
+  ]
+}

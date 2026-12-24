@@ -1,0 +1,142 @@
+"""Score drivers on maps they have never seen: a learned policy against a classical planner."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+
+import torch
+
+from .env import RoverlingEnv, make_maps
+from .mapping import LidarMap, Navigator, pursue
+from .safety import SafetyShield
+from .sensors import MAX_V, MAX_W, goal_vector
+
+EVAL_SEED = 970_000  # training maps start at 10_000. Seeds 900_000 and 950_000 were used for tuning
+
+
+def episode_scores(env, driver, on_reset, seconds):
+    """Run every environment through one fixed-length trial of repeated goals."""
+    env.auto_reset = False
+    env.max_steps = 10**9
+    n = env.nenv
+    alive = torch.ones(n, dtype=torch.bool, device=env.device)
+    res = defaultdict(lambda: torch.zeros(n, device=env.device))
+    env.reset()
+    obs = env.observe()
+    on_reset(torch.arange(n, device=env.device))
+    for t in range(int(seconds / env.sim.control_dt)):
+        cmd, touched = driver(obs, t)
+        before = env.sim.pose()[0][:, 0].clone()
+        obs, _, _, info = env.drive(cmd)
+        res["distance"] += (env.sim.pose()[0][:, 0] - before).norm(dim=1).nan_to_num() * alive
+        res["energy_wh"] += env.sim.motor_energy[:, 0] / 3600 * alive
+        res["shield"] += touched.float() * alive
+        res["goals"] += info["reached"] * alive
+        for k in ("tipped", "stuck", "out", "dead", "broken"):
+            res[k] += info[k] * alive
+        res["time"] += env.sim.control_dt * alive
+        ended = info["terminated"] & alive
+        alive = alive & ~info["terminated"]
+        if ended.any():
+            # Park what has finished on a safe pose, so it cannot disturb the batch.
+            idx = torch.nonzero(~alive)[:, 0]
+            env.reset(idx)
+            on_reset(idx)
+    return {k: v.sum().item() for k, v in res.items()} | {"roverlings": n}
+
+
+def make_driver(name, env, policy=None, shield=True):
+    """name: 'policy', 'planner' (lidar map, route planning, pure pursuit) or 'straight' (no perception)."""
+    dev, n = env.device, env.nenv
+    guard = SafetyShield((n,), env.onboard.dirs, env.onboard.mount[0], env.sim.control_dt, dev)
+    lmap = LidarMap(n, env.size, dev) if name == "planner" else None
+    nav = Navigator(lmap) if lmap else None
+    scale = torch.tensor([MAX_V, MAX_W], device=dev)
+
+    def reset(idx):
+        guard.reset(idx)
+        if lmap:
+            lmap.reset(idx)
+
+    @torch.no_grad()
+    def drive(obs, t):
+        f, goal = env.frame, env.goal[:, :2]
+        if name == "policy":
+            cmd = policy(obs) * scale
+        elif name == "planner":
+            lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
+            if t % 10 == 0:
+                nav.plan(goal)
+            cmd = nav.drive(f, goal)
+        else:
+            cmd = pursue(goal_vector(f, goal))
+        if not shield:
+            return cmd, torch.zeros(n, dtype=torch.bool, device=dev)
+        return guard(cmd, f)
+
+    return drive, reset
+
+
+def compare(policy, kinds=("surface", "cave", "lola"), n=256, maps=12, seconds=120, dmin=0.4, drivers=None):
+    """Return a list of result rows: one per terrain kind and driver, on the same maps and starting points."""
+    rows = []
+    drivers = drivers or [("policy", True), ("policy", False), ("planner", True), ("straight", True)]
+    for kind in kinds:
+        worlds, diff = make_maps([kind], maps, EVAL_SEED, dmin, 1.0)
+        for name, shield in drivers:
+            if name == "policy" and policy is None:
+                continue
+            env = RoverlingEnv(worlds, diff, n, "nav", seed=7)
+            drive, reset = make_driver(name, env, policy, shield)
+            r = episode_scores(env, drive, reset, seconds)
+            tries = r["goals"] + r["tipped"] + r["stuck"] + r["out"] + r["dead"] + r["broken"]
+            rows.append(dict(terrain=kind, driver=name + ("+shield" if shield else ""), goals=int(r["goals"]), success=round(r["goals"] / max(tries, 1), 4),
+                             goals_per_min=round(r["goals"] / max(r["time"] / 60, 1e-6), 2), tipped=int(r["tipped"]), stuck=int(r["stuck"]), out=int(r["out"]),
+                             dead=int(r["dead"]), broken=int(r["broken"]), wh_per_km=round(1000 * r["energy_wh"] / max(r["distance"], 1e-6), 1),
+                             shield_share=round(r["shield"] / max(r["time"] / env.sim.control_dt, 1), 3)))
+            print(json.dumps(rows[-1]), flush=True)
+            del env
+    return rows
+
+
+def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seconds=100, dmin=0.3):
+    """Ground seen by a lone roverling: the end-to-end exploration policy, against frontier planning with the nav policy."""
+    from .mapping import choose_frontiers, descend, lookahead, travel_cost
+    from .sensors import features
+
+    rows, scale = [], None
+    for kind in kinds:
+        worlds, diff = make_maps([kind], maps, EVAL_SEED + 500, dmin, 0.8)
+        for name in ("learned", "frontier"):
+            env = RoverlingEnv(worlds, diff, n, "explore", seed=11, episode_s=1e6, auto_reset=False, shielded=1.0)
+            dev = env.device
+            scale = torch.tensor([MAX_V, MAX_W], device=dev)
+            obs, alive = env.reset(), torch.ones(n, dtype=torch.bool, device=dev)
+            area, fails, lmap, way = torch.zeros(n, device=dev), 0, LidarMap(n, env.size, dev), None
+            with torch.no_grad():
+                for t in range(int(seconds / env.sim.control_dt)):
+                    if name == "learned":
+                        a = explorer(obs)
+                    else:
+                        f = env.frame
+                        lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
+                        start = lmap.cell(f.position[:, :2])
+                        if t % 15 == 0:
+                            target, _, _ = choose_frontiers(lmap, f.position[:, :2], torch.arange(n))
+                            cost, _, near = lmap.cost()
+                            seeds = torch.zeros_like(near)
+                            c = lmap.cell(target)
+                            seeds[torch.arange(n, device=dev), c[:, 1], c[:, 0]] = True
+                            V = travel_cost(torch.where(near, cost, 6.0), seeds, 240)
+                        way = lookahead(descend(V, start, 10), 2.2)
+                        x = features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0])
+                        a = nav(torch.nan_to_num(x).clamp(-5, 5))
+                    obs, _, _, info = env.step(a * alive[:, None])
+                    area = torch.where(alive, info["area"], area)
+                    fails += int((info["terminated"] & alive).sum())
+                    alive &= ~info["terminated"]
+            rows.append(dict(terrain=kind, explorer=name, mean_area_m2=round(float(area.mean()), 1), failed=fails, roverlings=n))
+            print(json.dumps(rows[-1]), flush=True)
+            del env
+    return rows

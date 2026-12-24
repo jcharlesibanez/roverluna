@@ -1,0 +1,14 @@
+{
+  "schema": "roverluna.study.v1",
+  "terrain": "surface",
+  "size": 32,
+  "seconds": 40,
+  "seed": 5,
+  "trials": 1,
+  "difficulty": 0.1,
+  "requirements": {"recovered_pct": 2, "reserve_pct": 15},
+  "designs": [
+    {"name": "Baseline", "roverlings": 1},
+    {"name": "Radio off", "roverlings": 1, "radio_m": 0}
+  ]
+}

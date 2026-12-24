@@ -1,0 +1,16 @@
+{
+  "schema": "roverluna.study.v1",
+  "terrain": "cave",
+  "size": 64,
+  "seed": 21,
+  "trials": 2,
+  "difficulty": [0.2, 0.35],
+  "seconds": 90,
+  "soil_spread": 0.1,
+  "requirements": {"recovered_pct": 5, "cave_pct": 5, "max_losses": 1, "reserve_pct": 20},
+  "failure": {"carrier": 1, "scout": 2, "at_s": 60},
+  "designs": [
+    {"name": "Shared", "roverlings": 3, "radio_m": 9},
+    {"name": "Resilient", "roverlings": 3, "radio_m": 9, "strategy": "resilient", "outage_s": 6}
+  ]
+}

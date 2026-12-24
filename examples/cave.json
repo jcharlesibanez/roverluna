@@ -1,0 +1,19 @@
+{
+  "schema": "roverluna.study.v1",
+  "terrain": "cave",
+  "size": 64,
+  "seconds": 300,
+  "seed": 970000,
+  "trials": 12,
+  "difficulty": [0.25, 0.7],
+  "charge": [0.4, 0.9],
+  "sun_elevation": [2, 18],
+  "soil_spread": 0.15,
+  "requirements": {"recovered_pct": 15, "cave_pct": 30, "verified_pct": 5, "reserve_pct": 15, "max_losses": 1, "return_home": true},
+  "failure": {"carrier": 1, "scout": 2, "at_s": 110},
+  "designs": [
+    {"name": "Shared", "roverlings": 3, "radio_m": 15, "recall_s": 60},
+    {"name": "Resilient", "roverlings": 3, "radio_m": 15, "strategy": "resilient", "outage_s": 15, "recall_s": 60},
+    {"name": "Fourth scout", "roverlings": 4, "radio_m": 15, "strategy": "resilient", "outage_s": 15, "recall_s": 60}
+  ]
+}
