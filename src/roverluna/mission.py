@@ -11,8 +11,10 @@ from scipy.ndimage import gaussian_filter, map_coordinates
 from .coordinator import assignments
 from .coverage import Coverage, Delivery
 from .design import Design
-from .mapping import RES, TwoLevelMap, lookahead, pursue, travel_cost
+from .directives import DirectiveController, MissionDirectives, PolicyKnobs
+from .mapping import RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, lookahead, pursue, travel_cost
 from .network import network
+from .observations import FieldNotes
 from .physics import Sim, quat_rotate, yaw_of
 from .power import PowerSystem
 from .robots import build_scene
@@ -58,12 +60,22 @@ class Mission:
     """Runs `nenv` copies of a mission at once, one per world, each with its own rover and roverlings."""
 
     def __init__(self, worlds, starts, policy, n_roverlings=4, coordinate=True, sun=None, soc=1.0, seed=0, record=False, drive_out=3.0, depth_w=None,
-                 design=None, deadline_s=float("inf")):
+                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None):
         self.design = design or Design(strategy="shared" if coordinate else "independent")
+        self.explorer = explorer or ExplorerConfig()
         self.deadline_s = deadline_s
         coordinate = self.design.strategy != "independent"
         n_roverlings = self.design.roverlings or n_roverlings
         self.K, self.M, self.coordinate, self.policy = n_roverlings, len(worlds), coordinate, policy
+        has_cave = worlds[0].centerline is not None
+        if directives is not None:
+            self.directives = directives
+            self.cave_only = (directives.knobs.scope == "cave_only") and has_cave
+        else:
+            self.cave_only = (worlds[0].name.startswith("deep-cave") if cave_only is None else bool(cave_only)) and has_cave
+            self.directives = MissionDirectives(knobs=PolicyKnobs(scope="cave_only" if self.cave_only else "all"))
+        if self.policy is not None and hasattr(self.policy, "reset_state"):
+            self.policy.reset_state()
         self.world = worlds[0]
         self.sim = Sim(build_scene(True, n_roverlings, scout=self.design.scout()), worlds, self.M, seed=seed)
         dev = self.dev = self.sim.tdev
@@ -96,7 +108,7 @@ class Mission:
         self.explore_t = torch.zeros(self.M, device=dev)
         self.land = torch.tensor(np.stack([orbital_map(w, self.map.n) for w in worlds]), device=dev)
         # Caves come first, unless told otherwise.
-        self.depth_w = (12.0 if worlds[0].centerline is not None else 0.0) if depth_w is None else depth_w
+        self.depth_w = (self.explorer.depth_w if worlds[0].centerline is not None else 0.0) if depth_w is None else depth_w
         self.coverage = Coverage(worlds, starts, self.map.n, dev)
         # The team is told where the way into the cave runs, as it would be from orbital photos. Nothing else about the map.
         doors = [way_in(w) for w in worlds]
@@ -104,8 +116,9 @@ class Mission:
         self.target_level = torch.zeros(B, dtype=torch.long, device=dev)
         self.finished = torch.zeros(B, dtype=torch.bool, device=dev)
         self.recall = False
-        self.V = self.explored = None
+        self.V = self.h = self.cost = self.explored = None
         self.t = 0
+        self.notes = FieldNotes()
         self.record = Record() if record else None
         self.delivery = Delivery(self.coverage)
         self.with_rover, self.disabled, self.refuel, self.relay, self.courier, self.deadline_return = (
@@ -114,6 +127,38 @@ class Mission:
         self.radio_tick = -1
         self.frame = None
         self.sweeps = z()
+        self.load_ema = torch.full((B,), 18.0 + self.design.hotel_w, device=dev)
+        self.home_dist_m = z()
+        self.pin_t = z()
+        self.pin_anchor = z(2)
+        self.obj_hold = z(dtype=torch.bool)
+        self.own_swath = torch.zeros(B, 2, self.map.n, self.map.n, dtype=torch.bool, device=dev)
+        self.peer_claims = [{} for _ in range(B)]  # b -> {peer_b: (swath_mask, timestamp_s)}
+        self.directive_ctrl = DirectiveController(self.directives, self.M, n_roverlings, self.map.n, self.hint, has_cave, dev)
+        if focus_mask is not None:
+            fm = torch.as_tensor(focus_mask, dtype=torch.float32, device=dev)
+            self.directive_ctrl.focus_mask = fm.repeat_interleave(n_roverlings, 0) if fm.shape[0] == self.M else fm
+        self._apply_directive_knobs()
+
+    def _apply_directive_knobs(self):
+        knobs = self.directives.knobs
+        self.cave_only = (knobs.scope == "cave_only") and (self.world.centerline is not None)
+        self.shield.terrain_risk = knobs.risk == "cautious"
+        self.speed_scale = 0.75 if knobs.risk == "cautious" else 1.0
+
+    def set_directives(self, directives: MissionDirectives):
+        """Hot-swap mission directives (zones, pins/roles, triggers, knobs) live mid-mission."""
+        self.directives = directives
+        self.directive_ctrl.apply(directives)
+        self._apply_directive_knobs()
+
+    @property
+    def focus_mask(self):
+        return self.directive_ctrl.focus_mask
+
+    @focus_mask.setter
+    def focus_mask(self, value):
+        self.directive_ctrl.focus_mask = value
 
     # -- radio -----------------------------------------------------------------
 
@@ -146,33 +191,98 @@ class Mission:
         base_xyz = self.sim.pose()[0][:, 0].repeat_interleave(self.K, 0)
         base = base_xyz[:, :2]
         d_home = (pos - base).norm(dim=1)
+        now_s = self.t * self.sim.control_dt
+        self.directive_ctrl.process_triggers(self.notes.events, frame, now_s)
+        knobs = self.directives.knobs
+        ko_mask = self.directive_ctrl.keepout_mask
+        ko_any = ko_mask if ko_mask.any() else None
+
+        ex = self.explorer
+        sun_bias = (ex.sun_w * (frame.soc < knobs.prefer_sun_below_soc).float()).repeat_interleave(2)
+        cost, h, near, unknown = self.map.survey(slip_w=ex.slip_w, sun_w=sun_bias, keepout_mask=ko_any)
+        # True Dijkstra mapped path distance back to the mothership (handles winding single-opening caves).
+        d_grid = self.map.path_distance_to(cost, h, near, base, goal_level=0, radius_m=CHARGE_RADIUS - 0.7)
+        sc_cell = self.map.cell(pos)
+        sc_lv = self.map.level(frame.position)
+        d_path = d_grid[self.map.index(sc_lv), sc_cell[:, 1], sc_cell[:, 0]]
+        fallback = d_home * torch.where(sc_lv == 1, 1.8, 1.3)
+        self.home_dist_m = torch.maximum(d_home, torch.where(d_path < 5000.0, d_path, fallback))
+
         cap = float(self.sim.scene.specs[1].battery_wh)
-        low = must_return(frame.soc, d_home, cap, speed=min(self.design.max_speed, 0.2),
-                          drive_w=18.0 + self.design.hotel_w)
+        cold = self.power.cold_factor[:, 1:].flatten()
+        low = must_return(frame.soc, self.home_dist_m, cap, speed=min(self.design.max_speed, knobs.return_speed),
+                          drive_w=self.load_ema, reserve=knobs.reserve_soc, cold=cold, route_factor=1.18)
         self.refuel = low | (self.refuel & (frame.soc <= 0.85))
         self.homing, sectors = assignments(self, pos, base, self.refuel)
-        # A scout beneath the carrier in a tube cannot dock through the roof.
+        # A scout beneath the carrier in a tube cannot dock through the roof, and full scouts do not draw charge.
         self.at_base_level = (frame.position[:, 2] - base_xyz[:, 2]).abs() < 1.5
-        self.charging = self.homing & (d_home < CHARGE_RADIUS) & self.at_base_level
-        # A roverling that is out of action must not keep the others away from the place it was heading for.
+        need_charge = self.power.soc[:, 1:].flatten() < 0.995
+        self.charging = self.homing & (d_home < CHARGE_RADIUS) & self.at_base_level & need_charge
+
+        # Evaluate explicit directive objectives (inspect pins, transects, relay anchors) for available scouts.
+        obj_override, obj_xy, obj_lv, obj_hold, obj_relay = self.directive_ctrl.step_objectives(
+            pos, sc_lv, ~(self.lost | self.homing | self.relay), dt=10 * self.sim.control_dt,
+        )
+        self.obj_hold = obj_hold
+        self.relay = self.relay | obj_relay
+
+        # A roverling that is out of action or executing an explicit pin/relay does not claim exploration frontiers.
         lost = self.lost | self.homing | self.relay
-        groups = torch.where(lost, -1 - torch.arange(len(lost), device=self.dev), self.groups)
-        target, level, found = self.map.choose(frame.position, groups, self.depth_w, self.hint, sectors=sectors)
-        # Keep a target until it is explored or reached, so roverlings do not dither.
+        frontier_busy = lost | obj_override
+        groups = torch.where(frontier_busy, -1 - torch.arange(len(lost), device=self.dev), self.groups)
+
+        # Share active branch swaths over radio and retain decayed beliefs (75 s TTL) across cave radio dropouts.
+        claim_ttl = 75.0
+        B, n = self.M * self.K, self.map.n
+        g_list = self.groups.tolist()
+        lost_list = frontier_busy.tolist()
+        external_claims = torch.zeros(B, 2, n, n, dtype=torch.bool, device=self.dev)
+        all_peer_claims = torch.zeros(B, 2, n, n, dtype=torch.bool, device=self.dev)
+        for b in range(B):
+            mem = self.peer_claims[b]
+            for peer in list(mem.keys()):
+                if now_s - mem[peer][1] > claim_ttl:
+                    del mem[peer]
+            m_start = (b // self.K) * self.K
+            for peer in range(m_start, m_start + self.K):
+                if peer == b:
+                    continue
+                if g_list[b] == g_list[peer]:
+                    if lost_list[peer] or not self.own_swath[peer].any():
+                        mem.pop(peer, None)
+                    else:
+                        mem[peer] = (self.own_swath[peer].clone(), now_s)
+                if peer in mem:
+                    all_peer_claims[b] |= mem[peer][0]
+                    if g_list[b] != g_list[peer]:
+                        external_claims[b] |= mem[peer][0]
+
+        target, level, found, swaths = self.map.choose(
+            frame.position, groups, self.depth_w, self.hint, spread=ex.spread, gain_w=ex.gain_w,
+            spread_w=ex.spread_w, sectors=sectors, slip_w=ex.slip_w, sun_w=ex.sun_w,
+            sector_w=ex.sector_w, soc=frame.soc, external_claims=external_claims, return_swaths=True,
+            focus_mask=self.focus_mask, keepout_mask=ko_any, sun_soc_threshold=knobs.prefer_sun_below_soc,
+        )
+        # Keep a target until it is explored, claimed by a teammate, or reached, so roverlings do not dither.
         cell = self.map.cell(self.target)
-        cost, h, near, unknown = self.map.survey()
-        near_unknown = torch.nn.functional.max_pool2d(unknown[:, None].float(), 5, 1, 2)[:, 0]
+        unclaimed = (unknown.view(B, 2, n, n) & ~all_peer_claims)
+        if self.focus_mask is not None:
+            unclaimed = unclaimed & (self.focus_mask > 0)
+        unclaimed = unclaimed.view(2 * B, n, n)
+        near_unknown = torch.nn.functional.max_pool2d(unclaimed[:, None].float(), 5, 1, 2)[:, 0]
         at = self.map.index(self.target_level)
         still = near_unknown[at, cell[:, 1], cell[:, 0]] > 0
         d = (pos - self.target).norm(dim=1)
         hopeless = self.idle_t > 16.0
-        for b in torch.nonzero(hopeless & self.has_target)[:, 0].tolist():
+        for b in torch.nonzero(hopeless & self.has_target & ~obj_override)[:, 0].tolist():
             y, x = int(cell[b, 1]), int(cell[b, 0])
             self.map.grid.bad[at[b], max(y - 4, 0) : y + 5, max(x - 4, 0) : x + 5] = 1.0
-        keep = self.has_target & still & (d > 1.0) & ~hopeless & found
-        self.target = torch.where(keep[:, None], self.target, target)
-        self.target_level = torch.where(keep, self.target_level, level)
-        self.has_target = (keep | found) & ~lost
+        keep = self.has_target & still & (d > 1.0) & ~hopeless & found & ~obj_override
+        self.target = torch.where(obj_override[:, None], obj_xy, torch.where(keep[:, None], self.target, target))
+        self.target_level = torch.where(obj_override, obj_lv, torch.where(keep, self.target_level, level))
+        self.has_target = (keep | found | obj_override) & ~lost
+        self.own_swath = torch.where(keep[:, None, None, None], self.own_swath, swaths)
+        self.own_swath[frontier_busy] = False
         fresh = ~keep
         self.idle_t = torch.where(fresh, 0.0, self.idle_t)
         self.best = torch.where(fresh, 1e9, self.best)
@@ -180,13 +290,12 @@ class Mission:
         self.finished = done
         goal = torch.where((self.homing | done)[:, None], base, self.target)
         cell = self.map.cell(goal)
-        n = cost.shape[-1]
         yy, xx = torch.meshgrid(torch.arange(n, device=self.dev), torch.arange(n, device=self.dev), indexing="ij")
         ring = torch.where((self.homing | done), CHARGE_RADIUS - 0.7, 0.4)[:, None, None]
         disc = torch.hypot((xx - cell[:, 0, None, None]) * RES, (yy - cell[:, 1, None, None]) * RES) < ring
         seeds = torch.zeros_like(near)
         seeds[self.map.index(torch.where(self.homing | done, 0, self.target_level))] = disc
-        self.V, self.h = travel_cost(self.map.optimistic(cost, near), seeds, None, h), h
+        self.V, self.h, self.cost = travel_cost(self.map.optimistic(cost, near), seeds, None, h), h, cost
         self.goal = goal
 
     def _rover_cmd(self, pose, yaw):
@@ -233,7 +342,10 @@ class Mission:
         on = exploring.repeat_interleave(K) & ~self.lost
         # Roverlings leave one at a time so they do not collide beside the rover.
         away = on & (self.explore_t.repeat_interleave(K) > self.launch_t)
+        touched = torch.zeros_like(away)
         if exploring.any():
+            if self.M == 1 and self.t % round(1 / dt) == 0:
+                self.notes.observe(self, f, away & ~(self.finished | self.charging | self.relay))
             self.map.update(f, self.onboard.dirs, self.onboard.mount[1], on)
             if self.t % 10 == 0 or self.V is None:
                 if self.radio_tick != self.t:
@@ -243,29 +355,78 @@ class Mission:
             self.radio_loss += offline * dt
             self.outage = torch.where(offline, self.outage + dt, 0.0)
             start = self.map.cell(f.position[:, :2])
-            self.way = lookahead(self.map.descend(self.V, self.h, f.position, 10), 2.2)
+            path = self.map.descend(self.V, self.h, f.position, 10)
+            cur_cost = self.cost[self.map.index(self.map.level(f.position))] if self.cost is not None else None
+            self.way = adaptive_lookahead(path, cur_cost, self.explorer.lookahead_min, self.explorer.lookahead_max)
             self.idle_t += dt * away * ~(self.homing | self.relay)
             prog = self.V[self.map.index(self.map.level(f.position)), start[:, 1], start[:, 0]]
             better = prog < self.best - 1.0
             self.best, self.idle_t = torch.where(better, prog, self.best), torch.where(better, 0.0, self.idle_t)
             x = features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1])
             if self.policy is None:
-                c = pursue(goal_vector(f, self.way), self.design.max_speed)
+                c = pursue(goal_vector(f, self.way), self.design.max_speed * self.speed_scale)
             else:
-                c = self.policy(torch.nan_to_num(x).clamp(-5, 5)) * torch.tensor([MAX_V, MAX_W], device=self.dev)
+                if hasattr(self.policy, "reset_state") and self.lost.any():
+                    self.policy.reset_state(self.lost)
+                c = self.policy(torch.nan_to_num(x).clamp(-5, 5)) * torch.tensor([MAX_V * self.speed_scale, MAX_W], device=self.dev)
             self.last_action = c / torch.tensor([MAX_V, MAX_W], device=self.dev)
             c, touched = self.shield(c, f)
             self.sweeps += touched & away
             at_goal = (self.homing | self.finished) & self.at_base_level & ((f.position[:, :2] - self.goal).norm(dim=1) < CHARGE_RADIUS - 0.4)
-            c = torch.where((away & ~self.relay & ~at_goal & (f.soc > 0.01))[:, None], c, 0.0)
+            driving = away & ~self.relay & ~self.obj_hold & ~at_goal & (f.soc > 0.01)
+            # Detect when a driving scout (including while homing up a cave ramp) is pinned against an obstacle;
+            # mark the cell ahead as bad so Dijkstra routes around the boulder instead of pushing into it indefinitely.
+            moved_pin = (f.position[:, :2] - self.pin_anchor).norm(dim=1) > 0.35
+            self.pin_anchor = torch.where(moved_pin[:, None] | ~driving[:, None], f.position[:, :2], self.pin_anchor)
+            self.pin_t = torch.where(moved_pin | ~driving, 0.0, self.pin_t + dt)
+            pinned = (self.pin_t > 6.0) & driving
+            if pinned.any():
+                lv_p = self.map.index(self.map.level(f.position))
+                for b in torch.nonzero(pinned)[:, 0].tolist():
+                    dvec = self.way[b] - f.position[b, :2]
+                    dlen = float(dvec.norm())
+                    ahead = f.position[b, :2] + (dvec / max(dlen, 1e-3)) * min(dlen, 0.75)
+                    bc = self.map.cell(ahead[None])[0]
+                    bx, by = int(bc[0]), int(bc[1])
+                    self.map.grid.bad[lv_p[b], max(by - 2, 0) : by + 3, max(bx - 2, 0) : bx + 3] += 1.5
+                    self.pin_t[b] = 0.0
+            c = torch.where(driving[:, None], c, 0.0)
             cmd[:, 1:] = c.view(M, K, 2)
         s.active[:, 1:] = exploring[:, None].float() * (self.explore_t[:, None] > self.launch_t.view(M, K) + 12)
         # Roverlings only push against the rover once they are clear of it.
         s.step(cmd)
-        self.charging &= ~self.lost & ~self.power.dead[:, 0].repeat_interleave(K)
-        self.power.charge_w[:, 1:] = self.charging.view(M, K) * CHARGE_W
-        self.power.charge_w[:, 0] = -self.charging.view(M, K).sum(1) * CHARGE_W * 1.25
-        self.power.step(lamp_on=(self.power.light < 5.0) & (torch.arange(K + 1, device=self.dev) > 0) & exploring[:, None])
+        if exploring.any():
+            # Record observed slip/shield friction and sunlit ground for team-shared routing.
+            w_offset = s.scene.specs[0].n_wheels
+            scout_slip = s.wheel_state[:, w_offset:, 1].abs().view(M, K, -1).mean(-1).flatten()
+            fric = torch.maximum((scout_slip - 0.35).clamp(0.0, 1.0), 0.7 * touched.float())
+            lit_now = (f.light > 100.0).float()
+            self.map.mark_experience(f.position, away & ~self.charging, fric, lit_now)
+        scout_soc = self.power.soc[:, 1:]
+        scout_temp = self.power.temp[:, 1:]
+        self.charging &= ~self.lost & ~self.power.dead[:, 0].repeat_interleave(K) & (scout_soc.flatten() < 0.995)
+        chg_mask = self.charging.view(M, K)
+        # CC-CV charging taper above 80% SoC, and warm-first lockout below 273 K (prevents lithium plating).
+        taper = ((1.0 - scout_soc) / 0.20).clamp(0.05, 1.0)
+        warm = scout_temp >= 273.0
+        max_chg = torch.minimum(torch.full_like(scout_soc, CHARGE_W), 0.75 * self.power.capacity[1:])
+        delivered = chg_mask.float() * torch.where(warm, max_chg * taper, self.power.heater[1:].expand_as(scout_soc))
+        self.power.charge_w[:, 1:] = torch.where(warm, delivered, 0.0)
+        self.power.charge_w[:, 0] = -delivered.sum(1) * 1.25
+        charge_heat = torch.zeros_like(self.power.wh)
+        charge_heat[:, 1:] = torch.where(warm, 0.05 * delivered, delivered)
+        charge_heat[:, 0] = 0.20 * delivered.sum(1)
+        stowed = torch.zeros(M, K + 1, dtype=torch.bool, device=self.dev)
+        stowed[:, 1:] = ~exploring[:, None]
+        radio_tx = torch.zeros(M, K + 1, dtype=torch.bool, device=self.dev)
+        radio_tx[:, 0] = exploring & self.links[:, 0, 1:].any(1)
+        radio_tx[:, 1:] = (away & (self.with_rover | self.relay)).view(M, K)
+        self.power.step(
+            lamp_on=(self.power.light < 5.0) & (torch.arange(K + 1, device=self.dev) > 0) & exploring[:, None],
+            radio_tx=radio_tx, stowed=stowed, charge_heat_w=charge_heat,
+        )
+        obs_load = self.power.load_w[:, 1:].flatten().clamp(5.0, 60.0)
+        self.load_ema = torch.where(away & ~self.charging, 0.95 * self.load_ema + 0.05 * obs_load, self.load_ema)
         up = quat_rotate(s.pose()[1], torch.tensor([0.0, 0, 1], device=self.dev))[..., 2]
         self.tipped |= (up[:, 1:].reshape(-1) < 0.5) & exploring.repeat_interleave(K)
         self.t += 1
@@ -324,7 +485,7 @@ class Mission:
         n = lambda v: v[0].cpu().numpy().copy()
         return dict(qpos=n(self.sim.qpos), t=self.t * self.sim.control_dt, phase=int(self.phase[0]), pos=n(p), yaw=n(yaw_of(q)), soc=n(self.power.soc),
                     solar=n(self.power.solar_w), light=n(self.power.light), links=n(self.links), area=float(self.team_area()[0]),
-                    explored=self.explored, status=self._status())
+                    explored=self.explored, status=self._status(), observations=self.notes.recent(self.t * self.sim.control_dt))
 
     def seen_by(self):
         """Map of who saw each cell first-hand: 0 for nobody, else the roverling's number."""
@@ -342,7 +503,8 @@ class Mission:
         share = lambda v: [None if x != x else round(100 * float(x), 1) for x in v]
         every, _, cave = self.coverage(self.map)
         delivery = Delivery.scores([self.delivery])
-        return dict(recovered_percent=share(delivery["recovered_pct"] / 100),
+        return dict(observations=self.notes.events, directives=self.directive_ctrl.status(),
+                    recovered_percent=share(delivery["recovered_pct"] / 100),
                     recovered_cave_percent=share(delivery["recovered_cave_pct"] / 100),
                     verified_percent=share(delivery["verified_pct"] / 100),
                     explored_percent=share(every), cave_percent=share(cave), area_m2=[round(float(a), 1) for a in self.team_area()], tipped=int(self.tipped.sum()),

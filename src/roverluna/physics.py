@@ -208,8 +208,25 @@ class Sim:
             self.w_geom = V([[specs[i].wheel_radius, specs[i].wheel_width, scene.model.body_mass[b]] for i, b in zip(self.wheel_robot, wb)], wp.vec3)
             self.w_root = I(scene.model.body_rootid[wb])
             self.w_rob = I(self.wheel_robot)
-            self.w_dof, self.w_act = I(np.concatenate(scene.wheel_dof)), I(np.concatenate(scene.wheel_act))
-            self.w_eff = V([[specs[i].gear_eff, specs[i].copper_loss] for i in self.wheel_robot], wp.vec2)
+            m_dof = list(np.concatenate(scene.wheel_dof))
+            m_act = list(np.concatenate(scene.wheel_act))
+            m_rob = list(self.wheel_robot)
+            m_eff = [[specs[i].gear_eff, specs[i].copper_loss] for i in self.wheel_robot]
+            for i, sa in enumerate(scene.steer_act):
+                for a in sa:
+                    m_dof.append(int(scene.model.jnt_dofadr[scene.model.actuator_trnid[a, 0]]))
+                    m_act.append(int(a))
+                    m_rob.append(i)
+                    m_eff.append([0.65, 0.02])
+            if scene.bay_act is not None:
+                for a in scene.bay_act:
+                    m_dof.append(int(scene.model.jnt_dofadr[scene.model.actuator_trnid[a, 0]]))
+                    m_act.append(int(a))
+                    m_rob.append(0)
+                    m_eff.append([0.65, 0.002])
+            self.nmotor = len(m_act)
+            self.m_dof, self.m_act, self.m_rob = I(m_dof), I(m_act), I(m_rob)
+            self.m_eff = V(m_eff, wp.vec2)
             self.h_body = I(scene.body)
             self.h_start = I(np.cumsum([0] + [len(s.hull) for s in specs]))
             self.h_pts = V(np.concatenate([np.array(s.hull, float) for s in specs]), wp.vec3)
@@ -330,7 +347,7 @@ class Sim:
         wp.launch(hull_kernel, (self.nenv, self.nrob), [self.terrain, self._map, self.h_body, self.h_start, self.h_pts, self.h_mass, self.h_rad, self.nrob,
                   self._active, d.xpos, d.xquat, d.subtree_com, d.cvel, d.xipos], [d.xfrc_applied, self._bump])
         mjw.step2(m, d)
-        wp.launch(motor_kernel, (self.nenv, self.nwheel), [self.w_dof, self.w_act, self.w_rob, self.w_eff, d.actuator_force, d.qvel, self.dt], [self._energy])
+        wp.launch(motor_kernel, (self.nenv, self.nmotor), [self.m_dof, self.m_act, self.m_rob, self.m_eff, d.actuator_force, d.qvel, self.dt], [self._energy])
 
     def step(self, cmd=None):
         """Advance one control period. cmd is (nenv, nrob, 2): forward speed and yaw rate."""
@@ -367,13 +384,29 @@ class Sim:
 
     # -- light, lidar, radio ---------------------------------------------------
 
-    def light(self, pos, nrm, sun, flux, bounce_rays=8):
+    def light(self, pos, nrm, sun, flux, bounce_rays=8, occlude=False, owner=None):
         """Direct and reflected sunlight (W/m^2) on plates at pos (nenv, k, 3) facing nrm."""
         shape = tuple(pos.shape[:2])
         self._light_seed += 1
+        if occlude and self.nrob > 1:
+            p, _ = self.pose()
+            rad = torch.tensor([s.radius * 0.85 for s in self.scene.specs], device=self.tdev)
+            mask = self.active.clone()
+            mask[:, 0] = 1.0  # carrier body is always present
+            bodies = torch.cat([p, (rad.expand(self.nenv, -1) * mask)[..., None]], -1).contiguous()
+            nrob = self.nrob
+            if owner is None:
+                own = torch.full((shape[1],), -1, dtype=torch.int32, device=self.tdev)
+            else:
+                own = torch.as_tensor(owner, dtype=torch.int32, device=self.tdev).contiguous()
+        else:
+            bodies = torch.zeros(self.nenv, 1, 4, dtype=torch.float32, device=self.tdev)
+            nrob = 0
+            own = torch.full((shape[1],), -1, dtype=torch.int32, device=self.tdev)
         with wp.ScopedDevice(self.device):
             a, b = wp.zeros(shape), wp.zeros(shape)
-            wp.launch(field.light_kernel, shape, [self.terrain, self._map, w3(pos), w3(nrm), w3(sun), wp.from_torch(flux.contiguous()), bounce_rays, self._light_seed], [a, b])
+            wp.launch(field.light_kernel, shape, [self.terrain, self._map, w3(pos), w3(nrm), w3(sun), wp.from_torch(flux.contiguous()),
+                      bounce_rays, self._light_seed, wp.from_torch(bodies, dtype=wp.vec4), nrob, wp.from_torch(own, dtype=wp.int32)], [a, b])
         return wp.to_torch(a), wp.to_torch(b)
 
     def lidar(self, origin, quat, dirs, max_range):

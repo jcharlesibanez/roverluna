@@ -41,6 +41,8 @@ TITLES = {
     "compare": "Compare two experiments",
     "plan": "Plan a deployment in the browser",
     "train": "Train a driver",
+    "improve": "Continuously improve a driver",
+    "benchmark": "Compare exploration drivers",
     "evaluate": "Score a driver",
     "export": "Export a driver for a robot",
     "pilot": "Drive a real robot",

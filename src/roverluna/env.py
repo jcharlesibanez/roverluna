@@ -49,10 +49,13 @@ class RoverlingEnv:
     forward speed and turn rate.
     """
 
-    def __init__(self, worlds, difficulty, nenv, task="nav", seed=0, noise=1.0, randomize=0.3, episode_s=60.0, auto_reset=True, shielded=0.0):
+    def __init__(self, worlds, difficulty, nenv, task="nav", seed=0, noise=1.0, randomize=0.3, episode_s=60.0, auto_reset=True,
+                 shielded=0.0, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None, hard_share=0.35):
         if task not in ("nav", "explore"):
             raise ValueError(f"unknown task {task!r}: use nav or explore")
         self.task, self.nenv, self.randomize, self.auto_reset = task, nenv, randomize, auto_reset
+        self.waypoint_mix, self.shield_penalty, self.energy_stress = float(waypoint_mix), float(shield_penalty), bool(energy_stress)
+        self.hard_share = float(hard_share)
         self.sim = Sim(build_scene(False, 1), worlds, nenv, seed=seed)
         dev = self.device = self.sim.tdev
         self.gen = torch.Generator(dev).manual_seed(seed)
@@ -65,6 +68,7 @@ class RoverlingEnv:
         self.under = torch.tensor([w.centerline is not None for w in worlds], device=dev)
         self.n_obs, self.n_act = N_FEATURES + (N_EXPLORE if task == "explore" else 0), 2
         self._build_goals(worlds)
+        self._load_hard_bank(hard_bank)
         z = lambda *s, **k: torch.zeros(nenv, *s, device=dev, **k)
         # The first `shielded` share of roverlings trains with the safety layer in the loop, so the policy
         # learns how the layer behaves and does not fight it.
@@ -74,9 +78,23 @@ class RoverlingEnv:
         self.last_action, self.pending, self.cmd = z(2), z(2), z(2)
         self.goal, self.prev_dist, self.stuck_anchor, self.stuck_t = z(3), z(), z(2), z()
         self.delay, self.gain = z(dtype=torch.bool), z(2)
+        self.carrot_mode = z(dtype=torch.bool)
+        self.leg_anchor, self.prev_heading = z(2), z(2)
+        self.last_shield = z(dtype=torch.bool)
+        self.last_shield_gap = z()
         self.cover = z(COVER_N, COVER_N, dtype=torch.bool)
         self.cover_count = z()
         self.reset()
+
+    def _load_hard_bank(self, hard_bank):
+        if not hard_bank:
+            self._hb_map = None
+            return
+        dev = self.device
+        self._hb_map = torch.tensor([int(c["map_idx"]) for c in hard_bank], dtype=torch.long, device=dev)
+        self._hb_pose = torch.tensor([[float(c["x"]), float(c["y"]), float(c["yaw"])] for c in hard_bank], dtype=torch.float32, device=dev)
+        self._hb_goal = torch.tensor([[float(c["goal_x"]), float(c["goal_y"]), 0.0] for c in hard_bank], dtype=torch.float32, device=dev)
+        self._hb_under = torch.tensor([bool(c.get("under", False)) for c in hard_bank], dtype=torch.bool, device=dev)
 
     def _build_goals(self, worlds):
         """For each safe point, up to 24 others with a clear line of sight 2 to 16 m away."""
@@ -112,42 +130,76 @@ class RoverlingEnv:
         allowed = (self.difficulty <= self.level + 1e-6).float()
         maps = torch.multinomial(allowed, k, replacement=True, generator=self.gen)
         start = torch.multinomial(self.usable[maps].float(), 1, generator=self.gen)[:, 0]
-        self.start_reset(envs, maps, start)
+        pose_ov = goal_ov = under_ov = None
+        if self._hb_map is not None and self.hard_share > 0:
+            use_hb = self._rand(k) < self.hard_share
+            if use_hb.any():
+                hb_i = torch.randint(len(self._hb_map), (k,), device=self.device, generator=self.gen)
+                maps = torch.where(use_hb, self._hb_map[hb_i], maps)
+                base_pose = torch.cat([self.points[maps, start, :2], (self._rand(k, 1) * 2 - 1) * np.pi], 1)
+                jitter = torch.cat([(self._rand(k, 2) - 0.5) * 0.7, (self._rand(k, 1) - 0.5) * 0.5], 1)
+                hb_pose = self._hb_pose[hb_i] + jitter
+                hb_pose[:, :2] = hb_pose[:, :2].clamp(3.0, self.size - 3.0)
+                pose_ov = torch.where(use_hb[:, None], hb_pose, base_pose)
+                under_ov = torch.where(use_hb, self._hb_under[hb_i], self.under[maps])
+                goal_ov = torch.where(use_hb[:, None], self._hb_goal[hb_i], torch.full((k, 3), float("nan"), device=self.device))
+        self.start_reset(envs, maps, start, pose_override=pose_ov, goal_override=goal_ov, under_override=under_ov)
         return self.observe() if k == self.nenv else None
 
-    def start_reset(self, envs, maps, start, goal=None):
+    def start_reset(self, envs, maps, start, goal=None, pose_override=None, goal_override=None, under_override=None):
         k = len(envs)
         p = self.points[maps, start]
-        pose = torch.cat([p[:, :2], (self._rand(k, 1) * 2 - 1) * np.pi], 1)
-        self.sim.reset(envs, maps, pose, self.under[maps])
+        pose = pose_override if pose_override is not None else torch.cat([p[:, :2], (self._rand(k, 1) * 2 - 1) * np.pi], 1)
+        under = under_override if under_override is not None else self.under[maps]
+        self.sim.reset(envs, maps, pose, under)
         self.sim.set_soil(envs, self.randomize, self.gen)
         az, el = self._rand(k) * 360, 1.0 + self._rand(k) ** 2 * 50
         self.power.sun[envs] = torch.tensor(direction(az.cpu().numpy(), el.cpu().numpy()).T, dtype=torch.float32, device=self.device)
-        self.power.reset(envs, 0.15 + 0.85 * self._rand(k))
+        if self.energy_stress:
+            soc = 0.12 + 0.78 * self._rand(k)
+            temp = 225.0 + 90.0 * self._rand(k)
+            self.power.reset(envs, soc, temp)
+        else:
+            self.power.reset(envs, 0.15 + 0.85 * self._rand(k))
         self.onboard.reset(envs)
         self.shield.reset(envs)
-        for t in (self.steps, self.goals_hit, self.last_action, self.pending, self.cmd, self.stuck_t):
+        for t in (self.steps, self.goals_hit, self.last_action, self.pending, self.cmd, self.stuck_t, self.prev_heading, self.last_shield_gap):
             t[envs] = 0
+        self.last_shield[envs] = False
         self.stuck_anchor[envs] = pose[:, :2]
+        self.leg_anchor[envs] = pose[:, :2]
         self.delay[envs] = self._rand(k) < 0.5
         self.gain[envs] = 1 + 0.5 * self.randomize * (self._rand(k, 2) - 0.5)
+        self.carrot_mode[envs] = (self._rand(k) < self.waypoint_mix) if self.waypoint_mix > 0 else False
         self.goal_idx[envs] = start
         self._next_goal(envs, goal)
+        if goal_override is not None:
+            has_ov = torch.isfinite(goal_override[:, 0])
+            if has_ov.any():
+                self.goal[envs] = torch.where(has_ov[:, None], goal_override, self.goal[envs])
+                self.prev_dist[envs] = (self.sim.pose()[0][envs, 0, :2] - self.goal[envs, :2]).norm(dim=1)
         if self.task == "explore":
             self.cover[envs] = False
             self.cover_count[envs] = 0
 
-    def _next_goal(self, envs, goal=None):
+    def _next_goal(self, envs, goal=None, relocalize=True):
         m, here = self.sim.map_id[envs].long(), self.goal_idx[envs]
         j = self.partners[m, here, torch.randint(24, (len(envs),), device=self.device, generator=self.gen)] if goal is None else goal
         self.goal_idx[envs] = j
         self.goal[envs] = self.points[m, j]
-        self.onboard.relocalize(envs)
+        if relocalize:
+            self.onboard.relocalize(envs)
         self.prev_dist[envs] = (self.sim.pose()[0][envs, 0, :2] - self.goal[envs, :2]).norm(dim=1)
 
     def observe(self):
         self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
         goal = self.goal[:, :2]
+        if self.task == "nav" and self.carrot_mode.any():
+            # Track a moving 2.2 m lookahead carrot, matching Mission's Dijkstra lookahead.
+            delta = goal - self.frame.position[:, :2]
+            dist = delta.norm(dim=1, keepdim=True).clamp(min=1e-4)
+            carrot = self.frame.position[:, :2] + delta * (dist.clamp(max=2.2) / dist)
+            goal = torch.where(self.carrot_mode[:, None], carrot, goal)
         if self.task == "explore":
             goal = self.frame.position[:, :2] + torch.stack([torch.cos(self.frame.yaw), torch.sin(self.frame.yaw)], 1) * 4
         f = features(self.frame, goal, self.last_action, self.onboard.dirs, self.onboard.mount[0])
@@ -197,8 +249,13 @@ class RoverlingEnv:
         self.pending = action
         cmd = want * torch.tensor([MAX_V, MAX_W], device=self.device)
         if self.has_shield.any():
-            safe, _ = self.shield(cmd, self.frame)
+            safe, touched = self.shield(cmd, self.frame)
+            self.last_shield = torch.where(self.has_shield, touched, False)
+            self.last_shield_gap = torch.where(self.has_shield, (cmd - safe).square().sum(1), 0.0)
             cmd = torch.where(self.has_shield[:, None], safe, cmd)
+        else:
+            self.last_shield.zero_()
+            self.last_shield_gap.zero_()
         return self.drive(cmd, action)
 
     def drive(self, cmd, action=None):
@@ -220,6 +277,16 @@ class RoverlingEnv:
         self.stuck_anchor = torch.where(moved[:, None], pos[:, :2], self.stuck_anchor)
         self.stuck_t = torch.where(moved, 0.0, self.stuck_t + s.control_dt)
 
+        # Track short motion legs to penalize unproductive reversals (oscillation).
+        leg = pos[:, :2] - self.leg_anchor
+        leg_len = leg.norm(dim=1)
+        new_leg = leg_len > 0.35
+        leg_dir = leg / leg_len.clamp(min=1e-4)[:, None]
+        has_prev = self.prev_heading.norm(dim=1) > 0.5
+        reversal = new_leg & has_prev & ((leg_dir * self.prev_heading).sum(1) < -0.7)
+        self.leg_anchor = torch.where(new_leg[:, None], pos[:, :2], self.leg_anchor)
+        self.prev_heading = torch.where(new_leg[:, None], leg_dir, self.prev_heading)
+
         broken = ~torch.isfinite(s.qpos).all(1) | ~torch.isfinite(s.qvel).all(1)
         out = (pos[:, :2] < 1.5).any(1) | (pos[:, :2] > self.size - 1.5).any(1)
         tipped, stuck = tilt > 0.96, self.stuck_t > 15.0
@@ -227,9 +294,14 @@ class RoverlingEnv:
         reached = (dist < 0.6) & (self.task == "nav")
         hard_bump = s.bump[:, 0] > 2.5 * ROVERLING_WEIGHT
 
-        r = -0.01 - 0.03 * (action - self.last_action).square().sum(1) - 0.0008 * (s.motor_energy[:, 0] / s.control_dt).clamp(max=60)
+        elec_w = (s.motor_energy[:, 0] / s.control_dt + self.power.internal_loss_w[:, 0]).clamp(max=60)
+        e_coeff = 0.0020 if self.energy_stress else 0.0008
+        r = -0.01 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
         r -= 1.5 * (tilt - 0.38).clamp(0, 0.6) + 0.12 * hard_bump + 0.04 * (s.bump[:, 0] > 1.0)
         r -= 0.02 * (cmd[:, 0] < -0.02)
+        if self.shield_penalty > 0:
+            r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap
+            r -= 0.08 * (reversal & ~reached).float()
         if self.task == "nav":
             r += 1.6 * (self.prev_dist - dist).clamp(-0.3, 0.3) + 4.0 * reached
             self.prev_dist = dist
@@ -240,10 +312,18 @@ class RoverlingEnv:
         truncated = self.steps >= self.max_steps
         done = terminated | truncated
         info = dict(reached=reached, tipped=tipped & ~broken, out=out, stuck=stuck & ~tipped, dead=dead, broken=broken, dist=dist, tilt=tilt,
+                    shield_touched=self.last_shield.clone(),
                     terminated=terminated, truncated=truncated & ~terminated, goals=self.goals_hit.clone(), steps=self.steps.clone())
         hit = torch.nonzero(reached & ~done)[:, 0]
         if len(hit):
-            self._next_goal(hit)
+            # In moving-carrot mode, keep accumulated odometry drift across chained waypoints.
+            no_reloc = hit[self.carrot_mode[hit]]
+            do_reloc = hit[~self.carrot_mode[hit]]
+            if len(do_reloc):
+                self._next_goal(do_reloc, relocalize=True)
+            if len(no_reloc):
+                self._next_goal(no_reloc, relocalize=False)
+                self.prev_heading[no_reloc] = 0.0
         obs = self.observe()
         if self.task == "explore":
             info["new_area"] = self._update_cover()

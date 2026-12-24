@@ -80,6 +80,8 @@ class Panel:
             (x, y), r = at(pos[s]), p(8)
             d.ellipse([x - r, y - r, x + r, y + r], fill=COLORS[s - 1], outline=(255, 255, 255), width=p(2) if selected == s else 1)
             d.text((x, y), str(s), font=self.fonts[13], fill=(0, 0, 0), anchor="mm")
+        if live:
+            self._bubbles(d, [at(q) for q in pos], row.get("observations", ()))
 
         img = Image.new("RGB", (self.w, self.h), (14, 15, 18))
         img.paste(tile, (p(12), p(12)))
@@ -108,6 +110,33 @@ class Panel:
             text(p(222), y + 17, f"{100 * soc:.0f}%", 15)
             text(R, y + 18, f"solar {row['solar'][s]:.0f} W", 13, SOFT, "ra")
         return img
+
+    def _bubbles(self, draw, positions, observations):
+        p, font = self.p, self.fonts[15]
+        occupied = [(x-p(9), y-p(9), x+p(9), y+p(9)) for x, y in positions]
+        for note in observations:
+            scout, label = note["scout"], note["label"]
+            x, y = positions[scout]
+            if not (0 <= x < self.side and 0 <= y < self.side):
+                continue
+            color = COLORS[scout-1]
+            width = draw.textlength(label, font=font) + p(18)
+            left = max(0, min(self.side - width, x - width / 2))
+            right = left + width
+            for sign in (-1, 1):
+                cy = y + sign * p(32)
+                top, bottom = cy - p(13), cy + p(13)
+                if top < 0 or bottom >= self.side:
+                    continue
+                if any(left < r and right > l and top < b and bottom > t for l, t, r, b in occupied):
+                    continue
+                occupied.append((left, top, right, bottom))
+                draw.rounded_rectangle(occupied[-1], radius=p(7), fill=color)
+                tip = max(left+p(10), min(right-p(10), x))
+                base = cy - sign*p(12)
+                draw.polygon([(tip-p(6), base), (tip+p(6), base), (x, y+sign*p(10))], fill=color)
+                draw.text(((left+right)/2, cy), label, fill=(14, 15, 18), font=font, anchor="mm")
+                break
 
     @staticmethod
     def _bar(d, x0, y0, x1, h, v, color):

@@ -58,6 +58,11 @@ def make_driver(name, env, policy=None, shield=True):
         guard.reset(idx)
         if lmap:
             lmap.reset(idx)
+        if policy is not None and hasattr(policy, "reset_state"):
+            if len(idx) == n:
+                policy.reset_state()
+            else:
+                policy.reset_state(idx)
 
     @torch.no_grad()
     def drive(obs, t):

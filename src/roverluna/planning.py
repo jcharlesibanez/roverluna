@@ -140,6 +140,6 @@ def write_editor(path, terrain, seed, difficulty, center=None):
     kinds = ["lola", "surface"] if terrain == "both" else [terrain]
     sites = [site_data(k, seed, difficulty, center if k == "lola" else None) for k in kinds]
     html = (ASSETS / "index.html").read_text()
-    for name in ("style.css", "explore.js", "view.js", "editor.js"):
+    for name in ("style.css", "explore.js", "bubbles.js", "view.js", "editor.js"):
         html = html.replace("{{" + name + "}}", (ASSETS / name).read_text())
     Path(path).write_text(html.replace("{{sites}}", json.dumps(sites, allow_nan=False)))

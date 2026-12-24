@@ -14,6 +14,7 @@
 <pre id="detail"></pre><p>Readings and commands are from the start of the control step. Position and battery show its end.</p>
 </section></div></main>
 <script>
+{{bubbles.js}}
 const data={{data}};
 const el=id=>document.getElementById(id), {row,frames,size}=data, slider=el('time'), ctx=el('map').getContext('2d');
 const photo=new Image(), colors=['#c4ff96','#ffd38d','#8bdeff','#ffafcb','#cbacff'];
@@ -21,6 +22,8 @@ el('title').textContent=row.design+' · Trial '+row.trial;
 el('result').textContent=row.inputs.world+' · '+size+' m · '+(row.metrics.success?'Passed':'Failed · '+row.metrics.failures.join(', '));
 slider.max=frames.length-1;
 for(const e of row.events) el('events').add(new Option(e.time_s+' s  ·  '+e.robot+'  ·  '+e.event,e.time_s));
+const notes=(row.observations || []).map(note=>({...note,robot:'C'+note.team+' · S'+note.scout}));
+for(const n of notes) el('events').add(new Option(n.time_s+' s  ·  '+n.robot+'  ·  '+n.label,n.time_s));
 frames[0].robots.forEach((r,i)=>el('robot').add(new Option(r.label,i)));
 function point(r){return [r.xyz[0]*940/size,940-r.xyz[1]*940/size]}
 function draw(){
@@ -48,6 +51,15 @@ function draw(){
     for(const v of [r.label,r.status,r.connected===null?'—':r.connected?'Up':'Down',(100*r.soc).toFixed(1)+'%',...r.cmd.map(x=>x.toFixed(2))]) tr.insertCell().textContent=v;
     tr.cells[0].style.color=color;
   });
+  const occupied=f.robots.map(r=>{
+    const [x,y]=point(r);
+    return [x-12,y-24,x+76,y+12];
+  });
+  bubbles(ctx,occupied,notes.filter(n=>f.time>=n.time_s && f.time-n.time_s<12).reverse().map(n=>{
+    const i=f.robots.findIndex(r=>r.label===n.robot);
+    const [x,y]=point(f.robots[i]);
+    return {x,y,text:n.label,color:colors[i%colors.length],offset:16};
+  }));
   const r=f.robots[+el('robot').value], vec=a=>a?a.map(x=>x.toFixed(2)).join('  '):'—';
   el('detail').textContent='XYZ (m)       '+vec(r.xyz)+'\nOdometry (m)  '+vec(r.odometry)+'\nGoal XY (m)   '+vec(r.goal)+'\nMin beam (m)  '+r.nearest.toFixed(2);
 }

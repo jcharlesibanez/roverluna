@@ -72,7 +72,7 @@ class Recorder:
         png = iio.imwrite("<bytes>", rgb[::-1].astype("uint8"), extension=".png")
         data = dict(row=row, size=world.size, frames=self.frames, terrain=base64.b64encode(png).decode())
         template = (ASSETS / "replay.html").read_text()
-        path.write_text(template.replace("{{css}}", (ASSETS / "report.css").read_text()).replace("{{data}}", encode(data)))
+        path.write_text(template.replace("{{bubbles.js}}", (ASSETS / "bubbles.js").read_text()).replace("{{css}}", (ASSETS / "report.css").read_text()).replace("{{data}}", encode(data)))
 
 
 def table(headings, rows):

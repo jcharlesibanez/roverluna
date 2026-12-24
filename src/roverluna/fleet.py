@@ -258,7 +258,8 @@ class Fleet:
         owner = self.owner.cpu().numpy()
         area = np.bincount(owner.ravel(), minlength=len(self.missions) + 1)[1:] * self.res**2
         teams = [
-            dict(pos=m.sim.pose()[0][0, :, :2].cpu().numpy(), status=m._status(), charge=m.power.soc[0].tolist(), area=float(a), out=int(m.phase[0]) == 3)
+            dict(pos=m.sim.pose()[0][0, :, :2].cpu().numpy(), status=m._status(), charge=m.power.soc[0].tolist(), area=float(a), out=int(m.phase[0]) == 3,
+                 observations=m.notes.recent(self.time), latest=m.notes.events[-3:], recorded=len(m.notes.events))
             for m, a in zip(self.missions, area)
         ]
         done = all(s in TROUBLE + ("Finished",) for t in teams for s in t["status"][1:])

@@ -488,10 +488,12 @@ class SurveyScreen(Screen):
         """Run the fleet until the screen closes, sending a picture to the interface now and then."""
         try:
             from .fleet import Fleet
+            from .observations import Journal
 
             policy = self.app.simulator()
             with self.app.gpu:
                 fleet = Fleet(self.site, self.rovers, policy)
+            journal = Journal(self.site.world.name)
             begin = last = time.perf_counter()  # begin: when the clock would have read zero at this speed
             speed, shown, rate_t = self.speed, 0.0, 0.0
             while not self.stop.is_set():
@@ -513,11 +515,12 @@ class SurveyScreen(Screen):
                 else:
                     fleet.step()
                 t = time.perf_counter()
+                journal.update(fleet.missions)
                 if t - shown > FRAME:
                     if t - last > 1.0:
                         self.rate, last, rate_t = (fleet.time - rate_t) / (t - last), t, fleet.time
                     shown = t
-                    self._send(fleet.snapshot())
+                    self._send(dict(fleet.snapshot(), journal=str(journal.path), log_error=journal.error))
                     if self.solid:
                         self._film(fleet)
         except Exception as e:  # Show it here, since the terminal is not free to print on.
@@ -605,6 +608,18 @@ class SurveyScreen(Screen):
                 line = Text.assemble((" ● ", c), (f"{status:<{max(w - 14, 8)}}", (RED if bad else SOFT) + " reverse" * (chosen == (i, s + 1))))
                 out.append(line.append_text(bar(charge, 6, RED if charge < 0.2 else c)).append(f"{100 * charge:4.0f}%", SOFT))
             out.append(Text(""))
+        if now:
+            count = sum(team["recorded"] for team in now["teams"])
+            out.append(Text(f"{count} observations", style=f"bold {INK}"))
+            if now["log_error"]:
+                out.append(Text("Could not save log · " + now["log_error"], style=RED))
+            elif count:
+                latest = [(note, i) for i, team in enumerate(now["teams"]) for note in team["latest"]]
+                for note, i in sorted(latest, key=lambda item: -item[0]["time_s"])[:3]:
+                    stamp = int(note["time_s"])
+                    out.append(Text.assemble((f"{stamp // 60}:{stamp % 60:02d} ", SOFT),
+                                             (f"{i+1}.{note['scout']} ", hexed(self.rovers[i].color)), (note["label"], INK)))
+                out.append(Text(now["journal"], style=SOFT))
         self.query_one("#teams", Static).update(Text("\n").join(out))
 
     def action_pause(self):

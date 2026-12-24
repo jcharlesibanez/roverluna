@@ -127,6 +127,23 @@ function rover(base,k) {
   pen.fillText('C–0'+(k+1),u,labelY+4);
 }
 
+function drawNotes() {
+  const occupied=[];
+  for(const base of fleet) {
+    const [x,y]=project(...xy(base.i)), radius=Math.max(22,scale*2);
+    occupied.push([x-radius,y-2.45*Math.max(11,scale)*squash-33,x+radius,y+radius]);
+  }
+  for(const s of survey.scouts) {
+    const [x,y]=project(...xy(s.i)), r=Math.max(6,scale*.26+2);
+    occupied.push([x-r,y-r,x+r,y+r]);
+  }
+  const active=survey.scouts.filter(s=>s.note && survey.time-s.note.time_s<12);
+  bubbles(pen,occupied,active.sort((a,b)=>b.note.time_s-a.note.time_s).map(s=>{
+    const [x,y]=project(...xy(s.i));
+    return {x,y,text:s.note.label,color:colors[s.team],offset:Math.max(8,scale*.26+2)};
+  }));
+}
+
 function draw() {
   pen.clearRect(0,0,overlay.width,overlay.height);
   if (survey) {
@@ -152,6 +169,7 @@ function draw() {
     }
   }
   fleet.forEach(rover);
+  if (survey) drawNotes();
 }
 
 let drag=null;

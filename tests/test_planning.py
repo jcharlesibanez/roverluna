@@ -92,6 +92,12 @@ function run() {
   return m.scouts;
 }
 assert.deepEqual(run(),run());
+const survey=new Survey(drive,[{i:cell(14,30),count:1}],(x,y)=>.1*x);
+survey.tick();assert.equal(survey.observations.length,0);
+survey.tick();assert.equal(survey.observations[0].label,"Hillside");
+assert.equal(survey.observations[0].slope_deg,11.3);
+for(let i=0;i<10;i++)survey.tick();
+assert.equal(survey.observations.length,1);
 """
     subprocess.run(["node", "-e", script], check=True)
 

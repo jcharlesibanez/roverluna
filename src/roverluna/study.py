@@ -237,7 +237,8 @@ def run_trial(case, study, design, policy, recorder):
             else:
                 m0._radio()
         recorder.capture(teams, fleet)
-    return dict(metrics=outcome(teams, study.requirements), device=str(m0.dev),
+    observations = [dict(team=i, **event) for i, m in enumerate(teams, 1) for event in m.notes.events]
+    return dict(observations=sorted(observations, key=lambda note: note["time_s"]), metrics=outcome(teams, study.requirements), device=str(m0.dev),
                 science=region, soil=m0.sim.soil[0].tolist(), scout_mass_kg=float(m0.sim.masses[1]),
                 sun_vector=m0.power.sun[0].tolist(), control_dt=dt, events=recorder.events)
 

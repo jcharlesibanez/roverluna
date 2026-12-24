@@ -178,9 +178,27 @@ def hemisphere(n: wp.vec3, u: float, v: float) -> wp.vec3:
     return wp.normalize(x * (r * wp.cos(phi)) + y * (r * wp.sin(phi)) + n * wp.sqrt(wp.max(0.0, 1.0 - u)))
 
 
+@wp.func
+def body_occluded(p: wp.vec3, d: wp.vec3, bodies: wp.array2d(dtype=wp.vec4), e: int, nrob: int, skip: int) -> bool:
+    """True if ray (p, d) hits another robot's bounding sphere."""
+    for j in range(nrob):
+        if j == skip:
+            continue
+        b = bodies[e, j]
+        if b[3] <= 0.0:
+            continue
+        oc = p - wp.vec3(b[0], b[1], b[2])
+        bb = wp.dot(oc, d)
+        disc = bb * bb - (wp.dot(oc, oc) - b[3] * b[3])
+        if disc > 0.0 and (-bb - wp.sqrt(disc) > 0.02 or -bb + wp.sqrt(disc) > 0.02):
+            return True
+    return False
+
+
 @wp.kernel
 def light_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), pos: wp.array2d(dtype=wp.vec3), nrm: wp.array2d(dtype=wp.vec3),
                  sun: wp.array(dtype=wp.vec3), flux: wp.array(dtype=wp.float32), bounce_rays: int, seed: int,
+                 bodies: wp.array2d(dtype=wp.vec4), nrob: int, owner: wp.array(dtype=wp.int32),
                  direct: wp.array2d(dtype=wp.float32), diffuse: wp.array2d(dtype=wp.float32)):
     """Direct sunlight, and sunlight reflected once off the ground (W/m^2), on small flat plates."""
     e, i = wp.tid()
@@ -189,7 +207,9 @@ def light_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), pos: wp.array2d(d
     c = wp.dot(n, s)
     direct[e, i] = 0.0
     if c > 0.0:
-        direct[e, i] = flux[e] * c * sun_visible(t, m, p, s, 4)
+        skip = owner[i] if nrob > 0 else -1
+        if nrob == 0 or not body_occluded(p, s, bodies, e, nrob, skip):
+            direct[e, i] = flux[e] * c * sun_visible(t, m, p, s, 4)
     rng = wp.rand_init(seed, e * 131 + i)
     acc = float(0.0)
     for _k in range(bounce_rays):

@@ -46,8 +46,17 @@ def drive(a):
 def train(a):
     from .ppo import train as go
 
-    go(a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init, start_level=a.level, shielded=a.shielded)
+    go(
+        a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init,
+        start_level=a.level, shielded=a.shielded, recurrent=a.recurrent,
+        waypoint_mix=a.waypoint_mix, shield_penalty=a.shield_penalty, energy_stress=a.energy_stress,
+    )
     print(f"Saved {a.out}/policy.pt")
+
+
+def improve(a):
+    from .improve import run
+    run(a)
 
 
 def bench(a):
@@ -143,6 +152,11 @@ def experiment_commands(cmd):
     s.add_argument("--right-design", help="alternative design (default: first recorded)")
 
 
+def benchmark(a):
+    from .benchmark import run
+    run(a)
+
+
 def evaluate(a):
     from .evaluate import compare
 
@@ -205,8 +219,16 @@ def mission(a):
     sun = _sun(a, w, start)
 
     policy = _policy(a.policy, "cuda:0" if wp.is_cuda_available() else "cpu")
+    directives = None
+    if a.directives:
+        from .directives import load_directives
+        try:
+            directives = load_directives(a.directives)
+        except (ValueError, OSError) as error:
+            raise SystemExit(str(error)) from error
     m = Mission([w], [start], policy, a.roverlings, not a.independent, sun, a.charge, a.seed,
-                record=bool(a.video), drive_out=0.0 if a.plan else 3.0)
+                record=bool(a.video), drive_out=0.0 if a.plan else 3.0,
+                cave_only=True if a.cave_only else None, directives=directives)
     samples = []
 
     def show(_, mission):
@@ -256,7 +278,15 @@ def watch(a):
 
     seed = int(np.random.default_rng().integers(1_000_000)) if a.seed is None else a.seed
     print(f"Terrain: {a.terrain}, seed {seed}. See it again with: roverluna watch --terrain {a.terrain} --seed {seed}")
-    go(Show(_policy(a.policy), a.terrain, seed, a.difficulty, a.roverlings, not a.independent, a.charge, a.sun_elevation, a.speed, a.size))
+    directives = None
+    if a.directives:
+        from .directives import load_directives
+        try:
+            directives = load_directives(a.directives)
+        except (ValueError, OSError) as error:
+            raise SystemExit(str(error)) from error
+    go(Show(_policy(a.policy), a.terrain, seed, a.difficulty, a.roverlings, not a.independent, a.charge, a.sun_elevation, a.speed, a.size,
+            cave_only=True if a.cave_only else None, directives=directives))
 
 
 def export(a):
@@ -315,7 +345,39 @@ def build_parser():
     s.add_argument("--init", help="start from this policy")
     s.add_argument("--level", type=float, default=0.25, help="starting difficulty, 0 to 1")
     s.add_argument("--shielded", type=float, default=0.0, help="share of roverlings that train with the safety layer on")
+    s.add_argument("--recurrent", action="store_true", help="use a recurrent GRU policy for temporal memory")
+    s.add_argument("--waypoint-mix", type=float, default=0.0, help="share of envs using moving lookahead carrots with persistent drift")
+    s.add_argument("--shield-penalty", type=float, default=0.0, help="reward penalty for triggering safety shield overrides")
+    s.add_argument("--energy-stress", action="store_true", help="randomize cold temperatures and lower SoC with stronger energy shaping")
     s.add_argument("--out", default="runs/nav")
+    s = cmd("improve", improve, "Continuously mine failures, fine-tune, tune exploration, and promote better drivers.")
+    s.add_argument("--init", default=DEFAULT_POLICY, help="starting champion checkpoint")
+    s.add_argument("--out", default="runs/improve", help="output directory for generations, ledger, and champion weights")
+    s.add_argument("--generations", type=int, default=5, help="number of improvement generations to run")
+    s.add_argument("--minutes-per-gen", type=float, default=8.0, help="PPO fine-tuning minutes per generation")
+    s.add_argument("--mine-worlds", type=int, default=6, help="missions run per generation to mine failure cases")
+    s.add_argument("--gate-worlds", type=int, default=9, help="held-out paired worlds used for promotion gating")
+    s.add_argument("--mission-seconds", type=int, default=240, help="duration of each mining and gating mission")
+    s.add_argument("--envs", type=int, default=1024, help="parallel training environments")
+    s.add_argument("--maps", type=int, default=48, help="fresh training maps per generation")
+    s.add_argument("--terrain", nargs="+", choices=kinds, default=["surface", "cave", "surface", "lola"])
+    s.add_argument("--feedforward", action="store_true", help="keep a feedforward driver instead of upgrading to recurrent GRU")
+    s.add_argument("--skip-explorer", action="store_true", help="skip tuning multi-scout exploration parameters")
+    s.add_argument("--explorer-trials", type=int, default=4, help="explorer parameter perturbations tested per generation")
+    s.add_argument("--energy-stress", action="store_true", help="enable cold-pack and low-SoC energy stress during fine-tuning")
+    s.add_argument("--min-gain", type=float, default=0.25, help="minimum paired composite score gain required to promote")
+    s.add_argument("--publish", action="store_true", help="also overwrite policies/nav.pt and policies/nav.onnx on promotion")
+    s = cmd("benchmark", benchmark, "Compare driving policies on paired exploration missions.")
+    s.add_argument("--replay", help="write an interactive HTML replay beside a trial .npz")
+    s.add_argument("--drivers", nargs="+", default=["classical", "existing"], choices=["classical", "existing", "ppo", "td3", "mapless-td3", "dqn"])
+    s.add_argument("--policy", default=DEFAULT_POLICY)
+    s.add_argument("--worlds", type=int, default=30)
+    s.add_argument("--seconds", type=int, default=600)
+    s.add_argument("--seeds", type=int, default=3)
+    s.add_argument("--updates", type=int, default=1000, help="24 vector steps per training block")
+    s.add_argument("--envs", type=int, default=512)
+    s.add_argument("--shields", nargs="+", choices=["standard", "risk"], default=["standard", "risk"])
+    s.add_argument("--out", default="runs/benchmark")
     s = cmd("evaluate", evaluate, "Score a policy against a classical planner on unseen maps.")
     s.add_argument("--policy", default=DEFAULT_POLICY)
     s.add_argument("--terrain", nargs="+", choices=kinds, default=kinds[:3])
@@ -345,6 +407,8 @@ def build_parser():
     s.add_argument("--policy", default=DEFAULT_POLICY)
     s.add_argument("--roverlings", type=int, default=4, choices=[1, 2, 3, 4])
     s.add_argument("--independent", action="store_true", help="roverlings do not share maps or split up targets")
+    s.add_argument("--cave-only", action="store_true", help="focus exploration exclusively inside the cave (default for deep-cave)")
+    s.add_argument("--directives", help="JSON file of structured mission directives (zones, objectives, triggers, knobs)")
     s.add_argument("--minutes", type=float, help="override plan duration (default without plan: 6)")
     s.add_argument("--recall", type=float, default=0, metavar="SECONDS", help="drive home for the last part of the mission")
     s.add_argument("--charge", type=float, default=1.0, help="roverling battery at the start, 0 to 1")
@@ -356,6 +420,8 @@ def build_parser():
     s.add_argument("--policy", default=DEFAULT_POLICY)
     s.add_argument("--roverlings", type=int, default=4, choices=[1, 2, 3, 4])
     s.add_argument("--independent", action="store_true", help="roverlings do not share maps or split up targets")
+    s.add_argument("--cave-only", action="store_true", help="focus exploration exclusively inside the cave (default for deep-cave)")
+    s.add_argument("--directives", help="JSON file of structured mission directives (zones, objectives, triggers, knobs)")
     s.add_argument("--charge", type=float, default=1.0, help="roverling battery at the start, 0 to 1")
     s.add_argument("--speed", type=int, default=4, choices=[1, 2, 4, 6, 8], help="times faster than real time")
     s = cmd("export", export, "Export a policy to ONNX for a robot.")

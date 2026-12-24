@@ -28,6 +28,10 @@ roverluna
    of the team that saw it first. Space pauses, left and right change the speed. V changes between the map and a 3D view that
    follows a robot, and Tab goes to the next robot.
 
+A short speech bubble follows the scout that makes a terrain observation for 12 simulated seconds. The terminal sidebar retains the latest three findings. Live surveys and the 3D watch window save timestamped field logs under `runs/observations/`. Each line identifies the team and scout, estimated position in metres, label and supporting measurements. The `mission --report` JSON includes `summary.observations`. Study replays let you jump to observations from the event list.
+
+Every second the detector checks levelled LiDAR returns for slope, roughness and raised rims. On the lower map layer it also checks elevated returns, opposing wall distances and openings for cave passages, narrow sections, wide chambers and possible junctions. Labels are geometric estimates. Confirmation takes two consecutive scans and matching features within 8 m are suppressed per team. The offline browser planner uses local elevation samples inside its surface scan, lists findings under **Observations** and exports them in `preview.observations`.
+
 Teams share maps when they are in radio contact. Robots of different rovers do not collide with or see each other, but
 they do drive around each other's parked rovers. Many rovers run slower than the chosen speed, and the real rate is shown.
 Two full teams on a 128 m map run at about 2.5 times real time on the 8 GB GPU it was written on.
@@ -259,3 +263,27 @@ can be driven through, and the interface.
 - Regolith heat properties: Hayne et al. (2017), J. Geophys. Res. Planets 122
 - Reflectance: McEwen (1991), lunar-Lambert function
 - Sun position: Meeus, *Astronomical Algorithms*, chapters 25, 47 and 53
+
+## Driving benchmark
+
+Run the existing drivers first. Add the four fresh training runs with the second command. Both commands reuse finished trials in the same folder.
+
+```bash
+roverluna benchmark
+roverluna benchmark --drivers classical existing ppo td3 mapless-td3 dqn
+roverluna benchmark --replay runs/benchmark/ppo-0-0-standard.npz
+```
+
+For a small pilot, append `--out runs/pilot --worlds 1 --seconds 100 --seeds 1 --updates 100 --envs 256` to both benchmark commands. The replay command writes an HTML file beside the trajectory. Open it locally to play at 4× speed or scrub through positions, headings and discovery credit.
+
+The full configuration runs 840 missions. Each uses four scouts for 600 seconds including deployment. Thirty 64 m worlds starting at seed 980000 alternate between surface (difficulty 0.4), cave (0.6) and rough surface (1.0). Every driver runs each world with the standard shield and with a risk variant that also slows down when two nearby LiDAR returns show an unusually large height change. This experimental rule draws on [terrain traversability filters](https://github.com/leggedrobotics/traversability_estimation). The default mission shield stays unchanged.
+
+Fresh models use three training seeds with the same navigation environment, 16 training maps per seed, reward, velocity limits and number of interactions (24 × updates × envs). PPO uses its native sensor encoder. The [DRL Robot Navigation](https://github.com/reiniscimurs/DRL-robot-navigation) adaptation uses 20 forward sectors, goal distance and angle, previous action, and an 800/600 TD3 actor. The [Mapless DRL](https://github.com/0-Aadithya-0/mapless-drl-navigation) adaptations use 24 sectors plus the goal, 256/256 hidden layers and either continuous TD3 or a four-action DQN. These are local implementations. Differences include observations and action spaces, so results measure whole drivers. The existing checkpoint has a separate training history.
+
+### Reading results
+
+- `report.md` shows means and 95% Student t intervals over world averages. A single world has no interval. Missing denominators appear as a dash. `results.json` contains the trials and `scouts.csv` lists individual contributions. Reports cover the selected drivers and shields in the latest command.
+- Coverage counts reachable cells directly hit by LiDAR on each layer, without the viewer's gap filling. First hits share credit equally within a tick, before radio exchange. Contribution uses all reachable cells as the denominator, so the shares add up to coverage. Motor Wh includes the whole mission. Distance counts active exploration only.
+- Mobility requires entering exploration, surviving, and avoiding an unresolved 15-second stall within 40 cm. A stuck scout regains mobility by leaving that radius. Tip-overs are tracked separately.
+- Once a second, inspect the last 30 continuous exploration seconds. Exclude deployment, relay duty, charging and return trips. Less than 0.5 m displacement and less than 0.5 m² new credit trigger a movement check. After at least 3 m of travel, flag 300° net rotation, three reversals of at least 150° over 25 cm legs, or repeated returns after leaving a 75 cm radius. Under 0.5 m travel, flag spinning or immobility regardless of LiDAR credit. Count the union of flagged intervals once, giving oscillation and circling equal weight. A recovery requires moving 1 m and earning fresh credit within 30 active seconds after an incident.
+- Use a new output directory when changing code, budgets, device or checkpoints. Rerun an interrupted command to reuse completed models and trials. Interrupted training restarts from the seed. Existing checkpoints and driving rewards are unchanged.

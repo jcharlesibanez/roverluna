@@ -181,6 +181,36 @@ class MapView(Raster):
             x, y = team["pos"][0] if team else (r.x, r.y)
             picked = self.selected == i
             self._mark(x, y, f"[{i + 1}]" if picked else f" {i + 1} ", Style(color="#101014", bgcolor=color, bold=True))
+        if self.live:
+            notes = [(note, team, hexed(rover.color)) for team, rover in zip(self.live["teams"], self.rovers)
+                     for note in team.get("observations", ())]
+            for note, team, color in sorted(notes, key=lambda item: -item[0]["time_s"]):
+                scout = note["scout"]
+                x, y = team["pos"][scout]
+                self._bubble(x, y, note["label"], color)
+
+    def _bubble(self, x, y, label, color):
+        """Anchor the tail to the scout, keeping robot markers and newer bubbles visible."""
+        n = len(self.pixels)
+        row = int((1 - y / self.site.size) * n / 2)
+        col = int(x / self.site.size * n)
+        text = f" {label} "
+        if len(text) > n:
+            return
+        for direction, tip in ((-1, "▼"), (1, "▲")):
+            tail = (row + direction, col)
+            line = row + 2 * direction
+            if not (0 <= line < n // 2 and 0 <= col < n) or tail in self.marks:
+                continue
+            for offset in (len(text) // 2, 1, len(text) - 2):
+                left = max(0, min(col - offset, n - len(text)))
+                if any((line, left + i) in self.marks for i in range(len(text))):
+                    continue
+                self.marks[tail] = (tip, Style(color=color), True)
+                style = Style(color=NIGHT, bgcolor=color, bold=True)
+                for i, ch in enumerate(text):
+                    self.marks[line, left + i] = (ch, style, False)
+                return
 
     def _mark(self, x, y, text, style, keep=False):
         """Put text on the map at a place in metres. keep leaves the ground colour behind it."""

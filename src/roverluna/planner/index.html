@@ -51,6 +51,7 @@
       <div class="row settings"><label for="duration">Survey duration</label>
         <select id="duration"><option value="60">1 min</option><option value="180" selected>3 min</option><option value="360">6 min</option><option value="600">10 min</option></select>
       </div>
+      <details id="journal" hidden><summary id="noteCount"></summary><div id="notes"></div></details>
       <details id="study">
         <summary>Physics study</summary>
         <p>Set success criteria for the whole fleet. The physics run includes unloading and measures reachable ground delivered to a carrier.</p>
@@ -97,6 +98,7 @@
 </main>
 <script>const sites={{sites}};</script>
 <script>{{explore.js}}</script>
+<script>{{bubbles.js}}</script>
 <script>{{view.js}}</script>
 <script>{{editor.js}}</script>
 </body></html>

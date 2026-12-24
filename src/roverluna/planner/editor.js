@@ -128,6 +128,17 @@ function stats() {
     $('team'+k).textContent=scouts.filter(s=>s.track.length).length+'/'+b.count+' deployed  ·  '+meters+' m traveled';
   });
   $('travel').textContent=total+' m';
+  const notes=survey?.observations ?? [];
+  $('journal').hidden=!notes.length;
+  $('noteCount').textContent='Observations · '+notes.length;
+  if(!notes.length) $('notes').replaceChildren();
+  for(const note of notes.slice($('notes').childElementCount)) {
+    const item=document.createElement('p');
+    item.textContent=timeText(note.time_s)+' · '+note.team+'.'+note.scout+' · '+note.label+
+      ' · '+note.slope_deg+'° at ('+note.x_m+', '+note.y_m+') m';
+    item.style.color=colors[note.team-1];
+    $('notes').prepend(item);
+  }
 }
 
 function reset() {
@@ -187,7 +198,7 @@ function openResults(data,restorePlan=true) {
 function planData() {
   const carriers=fleet.map(b=>({x_m:X(b.i)/2,y_m:Y(b.i)/2,count:b.count,approx_deg:locationAt(b.i)}));
   const plan={schema,study:studyOptions(),site:sites[siteIndex].site,carriers,duration_s:+$('duration').value};
-  if (survey) plan.preview={model:'shared-grid-v1',elapsed_s:survey.time,scanned_m2:survey.area,
+  if (survey) plan.preview={model:'shared-grid-v1',elapsed_s:survey.time,scanned_m2:survey.area,observations:survey.observations,
     scouts:survey.scouts.map(s=>({carrier:s.team+1,release_s:s.release,distance_m:s.meters,track_1hz_m:s.track.map(xy)}))};
   return plan;
 }
@@ -240,7 +251,7 @@ function animate(now) {
 $('go').onclick=()=>{
   if(survey?.time===+$('duration').value) return reset();
   if(!survey) {
-    try {survey=new Survey(drive,fleet);}
+    try {survey=new Survey(drive,fleet,(x,y)=>heights[5*y*640+5*x]/unit);}
     catch(error) {return notify(error.message);}
   }
   running=!running;

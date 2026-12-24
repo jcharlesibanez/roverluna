@@ -43,6 +43,11 @@ class RobotSpec:
     mli_conductance: float  # W/K to the ground
     gear_eff: float = 0.7
     panel_eff: float = 0.29
+    v_nom: float = 14.8  # nominal pack voltage (V)
+    r_int: float = 0.12  # internal pack resistance at 293 K (ohm)
+    charge_eff: float = 0.94  # coulombic / charge efficiency
+    radio_tx_w: float = 2.0  # incremental radio TX/relay draw (W)
+    standby_w: float = 1.5  # stowed low-power draw (W)
     mass: float = 0.0
     payload_kg: float = 0.0
     color: tuple = (0.8, 0.8, 0.8)
@@ -59,7 +64,8 @@ ROVERLING = RobotSpec(
     hull=_box_points(0.23, 0.13, -0.05, 0.10) + ((0.16, 0.0, 0.26),), sensor=(0.16, 0.0, 0.25), radius=0.33,
     panel_area=0.12, panels=(((0, 0, 1), (0, 0, 0.12), 0.4), ((0, 1, 0), (0, 0.14, 0.06), 0.3), ((0, -1, 0), (0, -0.14, 0.06), 0.3)),
     battery_wh=80.0, hotel_w=6.0, lidar_w=4.0, lamp_w=5.0, heater_w=6.0, copper_loss=1.2,
-    heat_capacity=5500.0, radiator_area=0.03, hull_area=0.08, mli_conductance=0.012, color=(0.85, 0.55, 0.15),
+    heat_capacity=5500.0, radiator_area=0.03, hull_area=0.08, mli_conductance=0.012,
+    v_nom=14.8, r_int=0.12, charge_eff=0.94, radio_tx_w=2.0, standby_w=1.5, color=(0.85, 0.55, 0.15),
 )
 ROVER = RobotSpec(
     kind="rover", wheel_radius=0.25, wheel_width=0.22, track=1.5, wheelbase=1.7, n_wheels=6, n_steer=4,
@@ -67,7 +73,8 @@ ROVER = RobotSpec(
     hull=_box_points(0.80, 0.42, -0.14, 0.30), sensor=(0.75, 0.0, 0.95), radius=1.25,
     panel_area=2.4, panels=(((0, 0, 1), (0, 0, 0.75), 0.25), ((0, 1, 0), (0, 0.45, 0.6), 0.375), ((0, -1, 0), (0, -0.45, 0.6), 0.375)),
     battery_wh=2400.0, hotel_w=45.0, lidar_w=12.0, lamp_w=30.0, heater_w=60.0, copper_loss=0.05,
-    heat_capacity=90000.0, radiator_area=0.35, hull_area=1.0, mli_conductance=0.15, color=(0.85, 0.85, 0.88),
+    heat_capacity=90000.0, radiator_area=0.35, hull_area=1.0, mli_conductance=0.15,
+    v_nom=29.6, r_int=0.03, charge_eff=0.94, radio_tx_w=8.0, standby_w=15.0, color=(0.85, 0.85, 0.88),
 )
 
 

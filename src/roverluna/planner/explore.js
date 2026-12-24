@@ -19,8 +19,10 @@ function nearest(mask, fleet, x, y, limit = Infinity) {
 }
 
 class Survey {
-  constructor(drive, fleet) {
+  constructor(drive, fleet, elevation=null) {
     this.time=0;
+    this.elevation=elevation;
+    this.observations=[];
     this.drive=drive.slice();
     this.owner=new Uint8Array(cells);
     this.area=0;
@@ -40,7 +42,7 @@ class Survey {
           if (d<best) { best=d; start=j; }
         }
         if (start<0) throw Error('No clear deployment path. Move carrier '+(team+1)+'.');
-        this.scouts.push({team, base:i, i:start, release:1+k*5, path:[], track:[], meters:0});
+        this.scouts.push({team, scout:k+1, base:i, i:start, release:1+k*5, path:[], track:[], meters:0});
       }
     });
   }
@@ -55,6 +57,31 @@ class Survey {
         }
       }
     }
+    if (this.elevation) this.observe(s);
+  }
+
+  // Use only heights inside this scan. Opposing samples cancel the local slope
+  // when looking for a depression. The preview has no underground layer.
+  observe(s) {
+    const x=X(s.i), y=Y(s.i);
+    if(!inside(x-4,y-4) || !inside(x+4,y+4)) return;
+    const h=(dx,dy)=>this.elevation(x+dx,y+dy);
+    const gx=(h(4,0)-h(-4,0))/4, gy=(h(0,4)-h(0,-4))/4;
+    const slope=Math.atan(Math.hypot(gx,gy))*180/Math.PI;
+    const rim=[[4,0],[3,3],[0,4],[-3,3],[-4,0],[-3,-3],[0,-4],[3,-3]]
+      .map(([a,b])=>h(a,b)-h(0,0)-(gx*a+gy*b)/2);
+    const relief=Math.sqrt(rim.reduce((sum,v)=>sum+v*v,0)/rim.length);
+    const label=rim.filter(v=>v>.13).length>=6?'Possible crater':
+      relief>=.12?'Rough ground':slope>=15?'Steep slope':slope>=8?'Hillside':
+      slope<=3 && relief<.05?'Level ground':null;
+    const previous=s.previous;
+    s.previous=label;
+    if(!label || label!==previous || this.time-(s.note?.time_s ?? -100)<12) return;
+    const [u,v]=xy(s.i);
+    if(this.observations.some(o=>o.label===label && Math.hypot(o.x_m-u,o.y_m-v)<8)) return;
+    s.note={time_s:this.time,team:s.team+1,scout:s.scout,x_m:u,y_m:v,label,
+      slope_deg:+slope.toFixed(1),roughness_m:+relief.toFixed(3)};
+    this.observations.push(s.note);
   }
 
   // Breadth-first search through observed ground. Prefer goals away from other assignments.

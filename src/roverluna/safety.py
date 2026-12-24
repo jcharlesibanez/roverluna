@@ -29,6 +29,8 @@ MAX_ACCEL, MAX_BRAKE = 0.3, 1.25  # m/s^2
 
 
 class SafetyShield:
+    terrain_risk = False
+
     def __init__(self, shape, dirs, sensor, dt, device=None, ride_height=0.17):
         z = lambda *s: torch.zeros(*shape, *s, device=device)
         self.dirs, self.sensor, self.dt, self.ride = dirs, sensor, dt, ride_height
@@ -72,6 +74,11 @@ class SafetyShield:
         void = (sink < -0.02) & (frame.ranges > t_low + 0.05) & (y_flat.abs() < HALF_WIDTH) & (x_flat > 0.2)
         # Two beams must agree, because a single one may just be a lost return.
         ledge = torch.where(void, x_flat - 0.30, far).topk(2, dim=-1, largest=False).values[..., 1]
+        if self.terrain_risk:
+            # Require two nearby beams to agree before slowing over steep or broken ground.
+            risk = near & (x < 1.25) & (z.abs() < 0.75) & (z.abs() > 0.07 + 0.28 * x)
+            second = torch.where(risk, x, far).topk(2, largest=False).values[..., 1]
+            rock = torch.minimum(rock, second)
         return torch.where(block, x, far).amin(-1), ledge, rock
 
     def __call__(self, cmd, frame: SensorFrame):
@@ -129,7 +136,7 @@ class SafetyShield:
         return torch.stack([safe_v, safe_w], -1), changed
 
 
-def must_return(soc, distance_home, capacity_wh, drive_w=24.0, speed=0.2, reserve=0.12):
+def must_return(soc, distance_home, capacity_wh, drive_w=24.0, speed=0.2, reserve=0.12, cold=1.0, route_factor=1.3):
     """True when the charge left only just covers the drive home plus a reserve."""
-    need = distance_home * 1.3 / speed / 3600 * drive_w / capacity_wh
+    need = distance_home * route_factor / speed / 3600 * (drive_w / cold) / capacity_wh
     return soc < need + reserve

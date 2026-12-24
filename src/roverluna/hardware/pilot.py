@@ -13,6 +13,15 @@ from ..safety import SafetyShield
 from ..sensors import MAX_V, MAX_W, N_FEATURES, beam_dirs, features
 
 
+class _RecurrentONNX(torch.nn.Module):
+    def __init__(self, policy):
+        super().__init__()
+        self.policy = policy
+
+    def forward(self, features, state):
+        return self.policy.step(features, state)
+
+
 def export_onnx(policy, path):
     """Write the policy as ONNX, so the robot does not need PyTorch weights or a GPU."""
     path = Path(path)
@@ -21,7 +30,16 @@ def export_onnx(policy, path):
 
     n = N_FEATURES + (N_EXPLORE if policy.explore else 0)
     policy = policy.to("cpu").eval()
-    torch.onnx.export(policy, (torch.zeros(1, n),), str(path), input_names=["features"], output_names=["action"], dynamo=True, external_data=False, verbose=False)
+    if getattr(policy, "recurrent", False):
+        wrapper = _RecurrentONNX(policy).eval()
+        h = torch.zeros(1, policy.hidden)
+        torch.onnx.export(
+            wrapper, (torch.zeros(1, n), h), str(path),
+            input_names=["features", "state"], output_names=["action", "next_state"],
+            dynamo=True, external_data=False, verbose=False,
+        )
+    else:
+        torch.onnx.export(policy, (torch.zeros(1, n),), str(path), input_names=["features"], output_names=["action"], dynamo=True, external_data=False, verbose=False)
     return path
 
 
@@ -44,6 +62,13 @@ class Pilot:
         self.last = torch.zeros(1, 2)
         self.cmd = np.zeros(2)
         self.missed = 0
+        state_in = next((i for i in self.net.get_inputs() if i.name == "state"), None)
+        self.state_shape = tuple(int(d) if isinstance(d, int) else 1 for d in state_in.shape) if state_in is not None else None
+        self.state = np.zeros(self.state_shape, dtype=np.float32) if self.state_shape is not None else None
+
+    def reset_state(self):
+        if self.state_shape is not None:
+            self.state = np.zeros(self.state_shape, dtype=np.float32)
 
     def tick(self, goal_xy):
         """One control period. Returns the distance to the goal, or None if sensors were missing."""
@@ -52,12 +77,17 @@ class Pilot:
             self.missed += 1
             self.cmd[:] = 0
             self.last[:] = 0
+            self.reset_state()
             self.robot.stop()
             return None
         f = frame.map(lambda t: torch.as_tensor(t, dtype=torch.float32)[None])
         goal = torch.as_tensor(goal_xy, dtype=torch.float32)[None]
         x = torch.nan_to_num(features(f, goal, self.last, self.dirs, self.mount)).clamp(-5, 5)
-        a = np.clip(self.net.run(None, {"features": x.numpy()})[0], -1, 1)
+        if self.state is not None:
+            raw, self.state = self.net.run(None, {"features": x.numpy(), "state": self.state})
+            a = np.clip(raw, -1, 1)
+        else:
+            a = np.clip(self.net.run(None, {"features": x.numpy()})[0], -1, 1)
         self.last = torch.as_tensor(a, dtype=torch.float32)
         want, _ = self.shield(self.last * torch.tensor([MAX_V, MAX_W]), f)
         want = want[0].numpy()

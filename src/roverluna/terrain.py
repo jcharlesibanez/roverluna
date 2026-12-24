@@ -355,11 +355,12 @@ def _entrance(S, land, rng, size, inset, ramp):
     return best[1:]
 
 
-def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface") -> World:
+def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface", skylights=True, deep=False) -> World:
     """A lava tube under generated or NASA ground, entered where its roof has fallen in.
 
     The tube winds, widens and narrows, and splits into side passages that end in hardened lava or join up again. Its
-    floor has ripples, ledges and heaps of fallen roof. Skylights open where the roof fell all the way in.
+    floor has ripples, ledges and heaps of fallen roof. Skylights open where the roof fell all the way in unless
+    `skylights=False`. With `deep=True`, generates a larger multi-branch sealed cave with a single surface opening.
     inset is the distance from the map edge to the top of the way in.
     """
     rng = np.random.default_rng(seed + 77_000)
@@ -369,8 +370,8 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
 
     # Small maps only have room for a small tube.
     room = np.clip((size - 32) / 32, 0, 1)
-    width = 4.5 + room * rng.uniform(0.8, 4.0)
-    height = np.clip(width * rng.uniform(0.38, 0.5), 2.3, 4.2)
+    width = (5.0 if deep else 4.5) + room * rng.uniform(1.0 if deep else 0.8, 4.0)
+    height = np.clip(width * rng.uniform(0.40 if deep else 0.38, 0.52 if deep else 0.5), 2.5 if deep else 2.3, 4.4 if deep else 4.2)
     roof = 1.4 + room * rng.uniform(0.6, 2.4)
     depth = height + roof + 0.6
     ramp = depth / np.tan(np.radians(rng.uniform(12, 15 + d) + 3 * (1 - room)))
@@ -378,7 +379,9 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     land = lambda p: map_coordinates(broad, [p[:, 1] / (5 * RES), p[:, 0] / (5 * RES)], order=1, mode="nearest")
     start, heading = _entrance(S, land, rng, size, inset, ramp)
     margin = 4.0 + width / 2
-    tries = [_wander(rng, size, start, heading, ramp + size * rng.uniform(1.1, 1.6), margin, np.zeros((0, 2)), 1.6 * width + 2, ramp + 3) for _ in range(6)]
+    trunk_scale = rng.uniform(1.8, 2.6) if deep else rng.uniform(1.1, 1.6)
+    gap_main = (1.35 if deep else 1.6) * width + 2
+    tries = [_wander(rng, size, start, heading, ramp + size * trunk_scale, margin, np.zeros((0, 2)), gap_main, ramp + 3) for _ in range(10 if deep else 6)]
     k = int(ramp / STRIDE)
     clear = 0.4 * width + 1.4 * depth + width / 2  # from the ramp to any tube that does not cut into its pit
 
@@ -407,13 +410,14 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
 
     # Side passages: some join the tube again around a pillar, the rest wander off.
     taken, pit_reach = [path], cKDTree(path[: k + 1])
-    for _ in range(int(rng.integers(1, 3)) + int(size // 60)):
+    n_branches = (int(rng.integers(3, 6)) + int(size // 40)) if deep else (int(rng.integers(1, 3)) + int(size // 60))
+    for _ in range(n_branches):
         j = int(rng.integers(k + 12, max(k + 13, m - 10)))
-        side, w = rng.choice([-1, 1]), width * rng.uniform(0.5, 0.75)
+        side, w = rng.choice([-1, 1]), width * rng.uniform(0.55 if deep else 0.5, 0.8 if deep else 0.75)
         tangent = path[min(j + 1, m - 1)] - path[j - 1]
         j2 = j + int(rng.uniform(4.5, 6.5) * width / STRIDE)
-        gap = (width + w) / 2 * 1.3 + 1.5
-        rejoins = rng.random() < 0.4 and j2 < m - 4
+        gap = (width + w) / 2 * (1.15 if deep else 1.3) + 1.5
+        rejoins = rng.random() < (0.3 if deep else 0.4) and j2 < m - 4
         if rejoins:
             run = path[j : j2 + 1]
             normal = np.gradient(gaussian_filter1d(run, 3, axis=0, mode="nearest"), axis=0)[:, ::-1] * [-1, 1]
@@ -428,7 +432,8 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
         else:
             h = np.arctan2(tangent[1], tangent[0]) + side * rng.uniform(0.7, 1.2)
             others = np.concatenate([path[np.abs(np.arange(m) - j) > 2 * gap / STRIDE], *taken[1:]])
-            br = _wander(rng, size, path[j], h, rng.uniform(16, 20 + 0.3 * size), margin, others, gap)
+            br_len = rng.uniform(22, 28 + 0.45 * size) if deep else rng.uniform(16, 20 + 0.3 * size)
+            br = _wander(rng, size, path[j], h, br_len, margin, others, gap)
             # It must get clear of the tube it left, or it would only widen it.
             if len(br) < 24 or cKDTree(path).query(br[-1])[0] < gap:
                 continue
@@ -497,7 +502,8 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
         F += rng.uniform(0.25, 0.4) * s * np.exp(-((r / s) ** 2) / 2)
         C += rng.uniform(0.3, 0.9) * np.exp(-((r / (1.2 * s)) ** 2) / 2)
         rubble = np.maximum(rubble, np.exp(-((r / (1.5 * s)) ** 2)))
-    for _ in range(int(rng.random() < 0.85) + int(rng.random() < (size - 48) / 100)):
+    n_skylights = (int(rng.random() < 0.85) + int(rng.random() < (size - 48) / 100)) if skylights else 0
+    for _ in range(n_skylights):
         j = spots(24)
         r, R = around(path[j] + normal[j] * rng.uniform(-0.2, 0.2) * main.width[j]), rng.uniform(0.9, 1.5 + 0.8 * room)
         lip = np.minimum(1.0, 0.45 * roof)
@@ -521,6 +527,13 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     S = np.where(pit & beyond & (S < C + 0.8), np.minimum(F, S), S)
     brow = pit & beyond & (S > F)
     hole |= pit & ~brow
+    if not skylights and hole.any():
+        from scipy.ndimage import label as cc_label
+        lab, cnt = cc_label(hole)
+        if cnt > 1:
+            sizes = np.bincount(lab.ravel())
+            sizes[0] = 0
+            hole = lab == int(sizes.argmax())
     F = np.where(pit & ~brow, S, F)
     tube &= ~(pit & ~brow)
 
@@ -556,9 +569,10 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     i = rng.integers(max(k - 8, 2), max(m - 6, k), 256)
     sp, nx = path[i], path[np.minimum(i + 2, m - 1)]
     yaw = np.arctan2(nx[:, 1] - sp[:, 1], nx[:, 0] - sp[:, 0]) + np.pi * (rng.random(256) < 0.3)
+    default_name = f"deep-cave-{seed}" if deep else f"{'cave' if ground == 'surface' else 'polar-cave'}-{seed}"
     return replace(base, S=S, F=F, C=C, hole=hole.astype(np.float32), rock=np.where(inside, rock_f, rock_s).astype(np.float32),
                    spawn=np.stack([sp[:, 0], sp[:, 1], yaw], 1).astype(np.float32), goals=goals,
-                   name=name or f"{'cave' if ground == 'surface' else 'polar-cave'}-{seed}",
+                   name=name or default_name,
                    centerline=np.concatenate([path, floor[:, None]], 1).astype(np.float32))
 
 
@@ -631,15 +645,18 @@ def lola_world(site="Site01", cx=None, cy=None, n=512, seed=0, difficulty=0.4, n
                        grid_rot=float(-np.radians(lon)), horizon=far_horizon(z, cx, cy, pixel))
 
 
-KINDS = ("surface", "cave", "lola", "lola-cave")
+KINDS = ("surface", "cave", "lola", "lola-cave", "deep-cave")
 
 
 def make_world(kind="surface", seed=0, difficulty=0.5, n=512, **kw) -> World:
-    """kind is surface, cave, lola (real south pole ground) or lola-cave (a tube under it)."""
+    """kind is surface, cave, lola (real south pole ground), lola-cave, or deep-cave (large single-opening sealed tube)."""
     if kind == "surface":
         return surface_world(seed, n, difficulty, **kw)
     if kind == "lola":
         return lola_world(seed=seed, n=n, difficulty=difficulty, **kw)
-    if kind in ("cave", "lola-cave"):
-        return cave_world(seed, n, difficulty, ground="surface" if kind == "cave" else "lola", **kw)
+    if kind in ("cave", "lola-cave", "deep-cave"):
+        if kind == "deep-cave":
+            kw.setdefault("skylights", False)
+            kw.setdefault("deep", True)
+        return cave_world(seed, n, difficulty, ground="lola" if kind == "lola-cave" else "surface", **kw)
     raise ValueError(f"unknown terrain kind {kind!r}: use {', '.join(KINDS)}")
