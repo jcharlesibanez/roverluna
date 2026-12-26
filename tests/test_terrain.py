@@ -77,3 +77,26 @@ def test_the_ground_seen_from_above_has_no_gaps(kind):
     w, _ = mission_world(kind, 2, 0.5, 64)
     assert all(np.isfinite(z).all() for z in (w.S, w.F, w.C, w.ground))
     assert np.ptp(w.ground) < 25
+
+
+@pytest.mark.parametrize("seed,size", [(1, 128), (2, 128), (7, 96)])
+def test_hub_cave_has_one_way_in_and_four_ways_on(seed, size):
+    from scipy.ndimage import label
+
+    w, start = mission_world("hub-cave", seed, 0.4, size)
+    tube = (w.hole < 0.5) & (w.C - w.F > 0.5)
+    assert label(w.hole > 0.5)[1] == 1
+    _, cave = reachable(w, start)
+    at = {name: (int(y / RES), int(x / RES)) for name, x, y in w.marks}
+    assert len(at) == 5
+    for name, (y, x) in at.items():
+        assert cave[y - 15 : y + 15, x - 15 : x + 15].any(), f"{name} must be reachable"
+    down = {name: float(w.S[i] - w.F[i]) for name, i in at.items()}
+    assert down["The Well"] == max(down.values()) > 0.17 * size and down["The Balcony"] < 0.7 * down["The Hub"]
+    # Without the hall, the tunnel and the four ways on are separate.
+    y, x = np.indices(tube.shape) * RES
+    hub = w.marks[0][1:]
+    parts, n = label(tube & (np.hypot(x - hub[0], y - hub[1]) > 0.14 * size))
+    assert (np.bincount(parts.ravel())[1:] > 2000).sum() == 5
+    with pytest.raises(ValueError):
+        mission_world("hub-cave", seed, 0.4, 64)

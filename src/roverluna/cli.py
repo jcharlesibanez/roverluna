@@ -1,4 +1,4 @@
-"""Command line: roverluna opens the interface, roverluna <command> --help shows options for the rest."""
+"""Command line: roverluna opens the window. The commands are for scripts, agents and CI."""
 
 from __future__ import annotations
 
@@ -26,7 +26,11 @@ def _policy(path, device="cuda:0"):
     return load(path, device)
 
 
-def interface(_):
+def interface(a):
+    if not a.terminal:
+        from .app import run
+
+        return run(DEFAULT_POLICY)
     from .tui import run
 
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -139,9 +143,9 @@ def train(a):
     body = a.body[0] if len(a.body) == 1 else a.body
     go(
         a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init,
-        start_level=a.level, shielded=a.shielded, recurrent=a.recurrent,
+        start_level=a.level, shielded=a.shielded, recurrent=a.recurrent, imitate_updates=a.imitate_updates,
         waypoint_mix=a.waypoint_mix, shield_penalty=a.shield_penalty, energy_stress=a.energy_stress,
-        body=body,
+        body=body, world_size=a.world_size,
     )
     print(f"Saved {a.out}/policy.pt")
 
@@ -334,7 +338,7 @@ def mission(a):
         area = float(mission.team_area()[0])
         charge = mission.power.soc[0].tolist()
         if a.report:
-            samples.append(dict(time_s=t, explored_fraction=explored, mapped_m2=area,
+            samples.append(dict(time_s=t, explored_fraction=explored, mapped_m2=area, **mission.frontier_telemetry(),
                                 charge_fraction=charge, position_m=mission.sim.pose()[0][0].tolist()))
         print(f"{t:5.0f} s  explored {100 * explored:3.0f}%  mapped {area:6.0f} m2  "
               f"charge {[round(x, 2) for x in charge]}", flush=True)
@@ -372,7 +376,7 @@ def mission(a):
 def watch(a):
     from .bodies import resolve_body
     from .watch import Show
-    from .watch import watch as go
+    from .app import watch as go
 
     try:
         body = resolve_body(a.body)
@@ -387,8 +391,8 @@ def watch(a):
             directives = load_directives(a.directives)
         except (ValueError, OSError) as error:
             raise SystemExit(str(error)) from error
-    go(Show(_policy(a.policy), a.terrain, seed, a.difficulty, a.roverlings, not a.independent, a.charge, a.sun_elevation, a.speed, a.size,
-            cave_only=True if a.cave_only else None, directives=directives, body=body))
+    go(lambda: Show(_policy(a.policy), a.terrain, seed, a.difficulty, a.roverlings, not a.independent, a.charge, a.sun_elevation, a.speed, a.size,
+            cave_only=True if a.cave_only else None, directives=directives, body=body), DEFAULT_POLICY)
 
 
 def export(a):
@@ -417,7 +421,8 @@ def build_parser():
     """Every command and its options. The interface makes its forms from this, so what is added here appears there too."""
     p = Parser(prog="roverluna", description="Lunar surface and cave training for autonomous roverlings.")
     p.set_defaults(fn=interface)
-    sub = p.add_subparsers(metavar="command", title="commands", description="Leave out the command to open the interface.")
+    p.add_argument("--terminal", action="store_true", help="open the older text interface, for machines without a desktop")
+    sub = p.add_subparsers(metavar="command", title="commands", description="Run plain `roverluna` to open the window. These are for scripts.")
     p.commands = sub.choices
     kinds = list(KINDS)
 
@@ -464,18 +469,20 @@ def build_parser():
     s.add_argument("--sun-azimuth", type=float, default=40.0)
     s = cmd("train", train, "Train a roverling policy.")
     s.add_argument("--body", nargs="+", default=["moon"], help="one or more celestial body presets or JSON paths")
-    s.add_argument("--task", choices=["nav", "explore"], default="nav")
-    s.add_argument("--terrain", nargs="+", choices=kinds, default=["surface", "cave", "surface", "lola"], help="repeat a kind to weight it")
+    s.add_argument("--task", choices=["nav", "explore", "frontier"], default="frontier")
+    s.add_argument("--terrain", nargs="+", choices=kinds, default=None, help="repeat a kind to weight it")
     s.add_argument("--minutes", type=float, default=14)
-    s.add_argument("--envs", type=int, default=2048)
+    s.add_argument("--envs", type=int, default=None)
     s.add_argument("--maps", type=int, default=48)
+    s.add_argument("--world-size", type=int, help="training map width in metres (default 96 for the frontier mix)")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--init", help="start from this policy")
+    s.add_argument("--imitate-updates", type=int, default=0, help="steering transfer from a feedforward --init or pure pursuit without --init")
     s.add_argument("--level", type=float, default=0.25, help="starting difficulty, 0 to 1")
-    s.add_argument("--shielded", type=float, default=0.0, help="share of roverlings that train with the safety layer on")
-    s.add_argument("--recurrent", action="store_true", help="use a recurrent GRU policy for temporal memory")
+    s.add_argument("--shielded", type=float, default=None, help="share of roverlings that train with the safety layer on")
+    s.add_argument("--recurrent", action="store_true", default=None, help="use a recurrent GRU policy for temporal memory")
     s.add_argument("--waypoint-mix", type=float, default=0.0, help="share of envs using moving lookahead carrots with persistent drift")
-    s.add_argument("--shield-penalty", type=float, default=0.0, help="reward penalty for triggering safety shield overrides")
+    s.add_argument("--shield-penalty", type=float, default=None, help="reward penalty for triggering safety shield overrides")
     s.add_argument("--energy-stress", action="store_true", help="randomize cold temperatures and lower SoC with stronger energy shaping")
     s.add_argument("--out", default="runs/nav")
     s = cmd("improve", improve, "Continuously mine failures, fine-tune, tune exploration, and promote better drivers.")
@@ -487,15 +494,17 @@ def build_parser():
     s.add_argument("--mine-worlds", type=int, default=6, help="missions run per generation to mine failure cases")
     s.add_argument("--gate-worlds", type=int, default=9, help="held-out paired worlds used for promotion gating")
     s.add_argument("--mission-seconds", type=int, default=240, help="duration of each mining and gating mission")
-    s.add_argument("--envs", type=int, default=1024, help="parallel training environments")
+    s.add_argument("--world-size", type=int, default=96, help="mission and training map size in metres")
+    s.add_argument("--candidate-init", help="fine-tune this new base policy against the existing champion")
+    s.add_argument("--envs", type=int, default=24, help="parallel training environments")
     s.add_argument("--maps", type=int, default=48, help="fresh training maps per generation")
-    s.add_argument("--terrain", nargs="+", choices=kinds, default=["surface", "cave", "surface", "lola"])
+    s.add_argument("--terrain", nargs="+", choices=kinds)
     s.add_argument("--feedforward", action="store_true", help="keep a feedforward driver instead of upgrading to recurrent GRU")
     s.add_argument("--skip-explorer", action="store_true", help="skip tuning multi-scout exploration parameters")
     s.add_argument("--explorer-trials", type=int, default=4, help="explorer parameter perturbations tested per generation")
     s.add_argument("--energy-stress", action="store_true", help="enable cold-pack and low-SoC energy stress during fine-tuning")
     s.add_argument("--min-gain", type=float, default=0.25, help="minimum paired composite score gain required to promote")
-    s.add_argument("--publish", action="store_true", help="also overwrite policies/nav.pt and policies/nav.onnx on promotion")
+    s.add_argument("--publish", action="store_true", help="install nav.pt, nav.onnx and explorer.json under policies/ on promotion")
     s = cmd("benchmark", benchmark, "Compare driving policies on paired exploration missions.")
     s.add_argument("--replay", help="write an interactive HTML replay beside a trial .npz")
     s.add_argument("--drivers", nargs="+", default=["classical", "existing"], choices=["classical", "existing", "ppo", "td3", "mapless-td3", "dqn"])

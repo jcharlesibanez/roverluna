@@ -10,8 +10,8 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from .env import CROP, N_EXPLORE, RoverlingEnv, make_maps
-from .sensors import ELEV, N_AZ, N_BEAMS, N_FEATURES, N_PROPRIO
+from .env import CROP, FRONTIER_KINDS, N_EXPLORE, RoverlingEnv, make_maps
+from .sensors import ELEV, MAX_V, MAX_W, N_AZ, N_BEAMS, N_FEATURES, N_MODE, N_PROPRIO, SKETCH_CH, SKETCH_N
 
 FAILS = ("tipped", "stuck", "out", "dead", "broken")
 
@@ -28,17 +28,25 @@ class RingConv(nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, explore=False, hidden=256, recurrent=False):
+    def __init__(self, explore=False, hidden=256, recurrent=False, frontier=False):
         super().__init__()
-        self.explore = explore
+        self.frontier = frontier
+        self.explore = explore and not frontier
         self.hidden = hidden
         self.recurrent = recurrent
         ch = 2 * len(ELEV)
         enc = lambda: nn.Sequential(RingConv(ch, 48, 5, 1), nn.ELU(), RingConv(48, 48, 5, 2), nn.ELU(), RingConv(48, 32, 3, 2), nn.ELU(), nn.Flatten())
         crop = lambda: nn.Sequential(nn.Conv2d(1, 16, 3, 2, 1), nn.ELU(), nn.Conv2d(16, 24, 3, 2, 1), nn.ELU(), nn.Flatten())
-        n = 32 * (N_AZ // 4) + N_PROPRIO + (24 * (CROP // 4) ** 2 if explore else 0)
+        def sketch():
+            return nn.Sequential(nn.Conv2d(SKETCH_CH, 16, 3, 2, 1), nn.ELU(),
+                                 nn.Conv2d(16, 32, 3, 2, 1), nn.ELU(),
+                                 nn.Conv2d(32, 32, 3, 2, 1), nn.ELU(), nn.Flatten(),
+                                 nn.Linear(32 * 3 * 3, 96), nn.ELU())
+        self.sketch_a, self.sketch_c = (sketch(), sketch()) if frontier else (None, None)
+        n = 32 * (N_AZ // 4) + N_PROPRIO
+        n += N_MODE + 96 if frontier else (24 * (CROP // 4) ** 2 if explore else 0)
         self.enc_a, self.enc_c = enc(), enc()
-        self.map_a, self.map_c = (crop(), crop()) if explore else (None, None)
+        self.map_a, self.map_c = (crop(), crop()) if self.explore else (None, None)
         if recurrent:
             self.gru_a, self.gru_c = nn.GRUCell(n, hidden), nn.GRUCell(n, hidden)
             head = lambda out: nn.Sequential(nn.ELU(), nn.Linear(hidden, hidden // 2), nn.ELU(), nn.Linear(hidden // 2, out))
@@ -72,7 +80,11 @@ class Policy(nn.Module):
     def _embed(self, x, enc, crop):
         lidar = x[:, : 2 * N_BEAMS].reshape(x.shape[0], 2 * len(ELEV), N_AZ)
         parts = [enc(lidar), x[:, 2 * N_BEAMS : N_FEATURES]]
-        if crop is not None:
+        if self.frontier:
+            sketch = self.sketch_a if enc is self.enc_a else self.sketch_c
+            split = N_FEATURES + N_MODE
+            parts.extend([x[:, N_FEATURES:split], sketch(x[:, split:].reshape(-1, SKETCH_CH, SKETCH_N, SKETCH_N))])
+        elif crop is not None:
             parts.append(crop(x[:, N_FEATURES : N_FEATURES + N_EXPLORE].reshape(x.shape[0], 1, CROP, CROP)))
         return torch.cat(parts, 1)
 
@@ -117,7 +129,7 @@ def save(policy, path, **meta):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
-        dict(state=policy.state_dict(), explore=policy.explore, recurrent=getattr(policy, "recurrent", False),
+        dict(state=policy.state_dict(), explore=policy.explore, frontier=policy.frontier, recurrent=getattr(policy, "recurrent", False),
              hidden=getattr(policy, "hidden", 256), meta=meta),
         path,
     )
@@ -125,34 +137,109 @@ def save(policy, path, **meta):
 
 def load(path, device="cpu"):
     ck = torch.load(path, map_location=device, weights_only=True)
-    p = Policy(ck["explore"], hidden=ck.get("hidden", 256), recurrent=ck.get("recurrent", False)).to(device)
+    p = Policy(ck["explore"], hidden=ck.get("hidden", 256), recurrent=ck.get("recurrent", False), frontier=ck.get("frontier", False)).to(device)
     p.load_state_dict(ck["state"])
     return p.eval()
 
 
 def _init_policy(init, task, recurrent, dev):
     if not init:
-        return Policy(task == "explore", recurrent=recurrent).to(dev)
+        return Policy(task == "explore", recurrent=recurrent, frontier=task == "frontier").to(dev)
     loaded = load(init, dev).train()
-    if bool(recurrent) == bool(loaded.recurrent):
+    if (recurrent, task == "frontier", task == "explore") == (loaded.recurrent, loaded.frontier, loaded.explore):
         return loaded
     # Warm-start a recurrent policy from a feedforward checkpoint's lidar encoders.
-    pi = Policy(loaded.explore, hidden=loaded.hidden, recurrent=recurrent).to(dev)
+    pi = Policy(task == "explore", hidden=loaded.hidden, recurrent=recurrent, frontier=task == "frontier").to(dev)
     pi.enc_a.load_state_dict(loaded.enc_a.state_dict())
     pi.enc_c.load_state_dict(loaded.enc_c.state_dict())
     if pi.map_a is not None and loaded.map_a is not None:
         pi.map_a.load_state_dict(loaded.map_a.state_dict())
         pi.map_c.load_state_dict(loaded.map_c.state_dict())
+    if pi.frontier and loaded.frontier:
+        pi.sketch_a.load_state_dict(loaded.sketch_a.state_dict())
+        pi.sketch_c.load_state_dict(loaded.sketch_c.state_dict())
     return pi
 
 
-def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes=10.0, nenv=2048, n_maps=48, seed=0, init=None,
+def _pursuit_teacher(features):
+    """Reconstruct just the odometry compass vector for a forward-only driving demonstration."""
+    from .mapping import pursue
+
+    prop = features[:, 2*N_BEAMS:]
+    goal = prop[:, :2] * torch.expm1(2 * prop[:, 2:3])
+    cmd = pursue(goal, vmax=0.43)
+    return torch.stack((cmd[:, 0] / MAX_V, cmd[:, 1] / MAX_W), 1)
+
+
+def _imitate_navigation(pi, teacher, env, updates):
+    """Optional feedforward-to-GRU transfer on actual onboard observations.
+
+    Sample a range of compass bearings on each scan, including turnarounds.
+    Teach steering over a turn, slowing for sharp turns and narrow passages.
+    PPO then optimizes both encoders and the recurrent controller together.
+    """
+    dev = env.device
+    steer = teacher if teacher is not None else _pursuit_teacher
+    with torch.no_grad():
+        sample = []
+        obs = env.reset()
+        for _ in range(100):
+            sample.append(obs)
+            obs, _, _, _ = env.step(steer(obs[:, :N_FEATURES]))
+        bank = torch.cat(sample)
+    opt = torch.optim.Adam(pi.parameters(), lr=0.00065)
+    batch = 192
+    for _ in range(updates):
+        x = bank[torch.randint(len(bank), (batch,), device=dev)]
+        angle = (torch.rand(batch, device=dev) * 2 - 1) * torch.pi
+        angle[:batch // 2] *= 0.25
+        state = pi.init_state(batch, dev)
+        loss = 0.
+        # Unroll beyond the two-second planning period. Propagate the
+        # preceding command too, so the student learns to straighten out
+        # after a turn instead of seeing a fixed action history.
+        previous = x[:, N_FEATURES-4:N_FEATURES-2]
+        for _ in range(12):
+            obs = x.clone()
+            obs[:, 2*N_BEAMS:2*N_BEAMS+2] = torch.stack((angle.cos(), angle.sin()), 1)
+            obs[:, N_FEATURES-4:N_FEATURES-2] = previous
+            with torch.no_grad():
+                target = steer(obs[:, :N_FEATURES])
+                cap = torch.minimum(1 - 0.5 * obs[:, N_FEATURES + 1], 0.86 - 0.35 * target[:, 1].abs())
+                target[:, 0] = target[:, 0].clamp(-cap, cap)
+            dist, state = pi.dist_step(obs, state)
+            loss = loss + (dist.mean - target).square().mean()
+            previous = target
+            angle = angle - target[:, 1] * env.sim.control_dt * MAX_W
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        if teacher is None:
+            pi.log_std.fill_(-2.)
+        else:
+            pi.log_std.copy_(teacher.log_std.clamp(-2.2, -1.3))
+    env.reset()
+
+
+def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, seed=0, init=None,
           horizon=24, epochs=4, batches=6, gamma=0.99, lam=0.95, lr=5e-4, target_kl=0.012, ent=0.002, start_level=0.25, log_every=10,
-          shielded=0.0, max_steps=None, recurrent=False, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None,
-          hard_share=0.35, map_seed=None, body=None):
+          shielded=None, max_steps=None, recurrent=None, waypoint_mix=0.0, shield_penalty=None, energy_stress=False, hard_bank=None,
+          hard_share=0.35, map_seed=None, body=None, world_size=None, imitate_updates=0):
     """Train until the time is up. Saves the policy and a JSONL log under `out`."""
     from .bodies import resolve_body
 
+    frontier = task == "frontier"
+    if kinds is None:
+        kinds = FRONTIER_KINDS if frontier else ("surface", "cave", "surface", "lola")
+    if nenv is None:
+        nenv = 24 if frontier else 2048
+    if recurrent is None:
+        recurrent = frontier
+    if shielded is None:
+        shielded = float(frontier)
+    if shield_penalty is None:
+        shield_penalty = 0.08 if frontier else 0.
     bodies = [resolve_body(b) for b in body] if isinstance(body, (list, tuple)) else [resolve_body(body)]
     if len(bodies) > 1:
         # Multi-body domain training: cycle bodies cleanly in sequential stages sharing policy weights.
@@ -169,7 +256,7 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
                 log_every=log_every, shielded=shielded, max_steps=per_steps, recurrent=recurrent,
                 waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
                 hard_bank=hard_bank, hard_share=hard_share,
-                map_seed=(None if map_seed is None else map_seed + idx_b * 100), body=b,
+                map_seed=(None if map_seed is None else map_seed + idx_b * 100), body=b, world_size=world_size, imitate_updates=imitate_updates if idx_b == 0 else 0,
             )
             cur_init = stage_dir / "policy.pt"
         save(pi, out_p / "policy.pt", bodies=[b.id for b in bodies], kinds=list(kinds), task=task, recurrent=pi.recurrent)
@@ -180,17 +267,19 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     mseed = (10_000 + seed) if map_seed is None else map_seed
-    maps, diff = make_maps(list(kinds), n_maps, mseed, body=b)
+    from .terrain import RES as terrain_res
+    n = round(world_size / terrain_res) if world_size else (960 if "hub-cave" in kinds else 640 if frontier else 512)
+    maps, diff = make_maps(list(kinds), n_maps, mseed, n=n, body=b)
     extra_worlds = []
     bank_entries = []
     if hard_bank:
-        from .terrain import make_world
+        from .sites import mission_world
         seen_keys = {}
         for case in hard_bank:
             wkey = (case["terrain"], int(case["seed"]), round(float(case["difficulty"]), 2))
             if wkey not in seen_keys:
                 seen_keys[wkey] = len(maps) + len(extra_worlds)
-                extra_worlds.append(make_world(wkey[0], wkey[1], wkey[2], body=b))
+                extra_worlds.append(mission_world(*wkey, size=n * terrain_res, body=b)[0])
             bank_entries.append(dict(case, map_idx=seen_keys[wkey]))
         if extra_worlds:
             import numpy as np
@@ -205,10 +294,16 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
     env.reset()
     dev = env.device
     pi = _init_policy(init, task, recurrent, dev)
+    if imitate_updates:
+        teacher = load(init, dev) if init else None
+        if not (pi.frontier and pi.recurrent) or (teacher and (teacher.frontier or teacher.explore or teacher.recurrent)):
+            raise ValueError("Imitation needs a recurrent frontier student and an optional feedforward navigation teacher")
+        _imitate_navigation(pi, teacher, env, imitate_updates)
     opt = torch.optim.Adam(pi.parameters(), lr=lr, eps=1e-5)
     obs = env.observe()
     # Spread episode ends out, so resets do not all land on the same step.
-    env.steps[:] = torch.randint(env.max_steps, (nenv,), device=dev)
+    if not frontier:
+        env.steps[:] = torch.randint(env.max_steps, (nenv,), device=dev)
     buf = lambda *s: torch.zeros(horizon, nenv, *s, device=dev)
     O, A, L, R, D, V = buf(env.n_obs), buf(2), buf(), buf(), buf(), buf()
     h_a = pi.init_state(nenv, dev) if pi.recurrent else None
@@ -218,7 +313,8 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
     config = dict(
         body=b.id, kinds=list(kinds), task=task, seed=seed, nenv=nenv, n_maps=n_maps, map_seed=mseed, shielded=shielded,
         recurrent=pi.recurrent, waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
-        hard_cases=len(bank_entries),
+        hard_cases=len(bank_entries), imitate_updates=imitate_updates, world_size=n * terrain_res,
+        teacher=("navigation" if init else "pursuit") if imitate_updates else None,
     )
     while (total < max_steps if max_steps is not None else time.time() - t0 < minutes * 60):
         with torch.no_grad():
@@ -251,6 +347,10 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
                     stats["shield"] += info["shield_touched"].float().mean() / horizon / log_every
                 stats["reward"] += r.mean() / horizon / log_every
                 stats["done"] += done.sum()
+                if frontier:
+                    stats["floor"] += info["new_area"].sum()
+                    stats["exploring"] += info["exploring"].sum()
+                    stats["stalls"] += info["stalled"].sum()
                 if task == "explore":
                     stats["area"] += (info["area"] * tr).sum()
                     stats["full"] += tr.sum()
@@ -312,7 +412,8 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
                     kls.append(((ratio - 1) - logratio).mean().detach())
         kl = float(torch.stack(kls[-batches:]).mean())
         for g in opt.param_groups:
-            g["lr"] = min(max(g["lr"] * (0.75 if kl > 1.6 * target_kl else 1.25 if kl < 0.6 * target_kl else 1.0), 5e-5), 1.5e-3)
+            change = 0.75 if kl > 1.6 * target_kl else 1.25 if kl < 0.6 * target_kl else 1.0
+            g["lr"] = min(max(g["lr"] * change, min(lr, 5e-5)), 1.5e-3)
         it += 1
         total += horizon * nenv
         if it % log_every == 0:
@@ -321,7 +422,8 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
             tries = s["reached"] + fails
             rate = s["reached"] / max(tries, 1) if task == "nav" else 1 - fails / max(s["done"], 1)
             ema = rate if ema is None else 0.6 * ema + 0.4 * rate
-            if ema > (0.93 if task == "nav" else 0.85) and env.level < 1.0:
+            progressing = not frontier or (s["exploring"] > 0 and s["floor"] / s["exploring"] > 0.025)
+            if progressing and ema > (0.93 if task == "nav" else 0.85) and env.level < 1.0:
                 env.level = min(env.level + 0.04, 1.0)
             row = dict(it=it, steps=total, minutes=round((time.time() - t0) / 60, 2), level=round(env.level, 2), success=round(rate, 4),
                        reward=round(s["reward"], 4), kl=round(kl, 4), std=round(pi.log_std.detach().exp().mean().item(), 3),
@@ -329,12 +431,15 @@ def train(out, kinds=("surface", "cave", "surface", "lola"), task="nav", minutes
                        **{k: int(s[k]) for k in FAILS})
             if task == "nav":
                 row["goals_per_min"] = round(s["reached"] / (log_every * horizon * nenv * env.sim.control_dt / 60), 2)
+            elif frontier:
+                row["expansion_m2_min"] = round(60 * s["floor"] / max(1., s["exploring"] * env.sim.control_dt), 2)
+                row["stalls"] = int(s["stalls"])
             else:
                 row["area"] = round(s["area"] / max(s["full"], 1), 1)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
             stats = defaultdict(float)
-            save(pi, out / "policy.pt", **config, steps=total)
-    save(pi, out / "policy.pt", **config, steps=total)
+            save(pi, out / "policy.pt", **config, steps=total, level=env.level)
+    save(pi, out / "policy.pt", **config, steps=total, level=env.level)
     return pi

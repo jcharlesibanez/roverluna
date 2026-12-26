@@ -16,17 +16,28 @@ ln -s "$PWD/.venv/bin/roverluna" ~/.local/bin/roverluna    # once, so that the c
 roverluna
 ```
 
-`roverluna` opens the interface in your terminal. Everything can be done from there.
+`roverluna` opens a window with three choices. Use the mouse, or the arrow keys, Enter and Escape.
 
-1. **Generate a world.** It starts with all the generator can do: 128 m of ground with a lava tube under it. Change the size
-   (32 to 128 m), the noise (flat and empty to broken ground full of craters and rocks), the ground (generated, or the real
-   south pole from NASA data) and whether there is a tube. The tube shows through the map in blue. R gives a different world,
-   and V shows it in 3D, in the terminal: from above, at the way in, inside the tube and on the ground.
-2. **Create rovers.** A adds one, up to six. Each has its own color and one to four roverlings. Left and right set how many,
-   C changes the color, and shift with the arrows or a click on the map moves the rover. The first one parks at the cave.
-3. **Launch.** The rovers unload and their roverlings explore, in the full physics simulation. Ground lights up in the color
-   of the team that saw it first. Space pauses, left and right change the speed. V changes between the map and a 3D view that
-   follows a robot, and Tab goes to the next robot.
+1. **Run an experiment.** Flip through caves in 3D: the way in, a flight through the tube, or from above. Set the world
+   (Moon, Mars and others), size, ground and team if you like, then start. You watch the team live. Click a robot to follow it,
+   drag to look around, and press Up or Down to change the speed.
+2. **Drive.** Pick a cave and drive a roverling or the rover into it with WASD.
+3. **Past experiments.** Every run longer than 20 simulated seconds is recorded under `runs/experiments/` when you leave it.
+   Open one to watch it again with a free camera. Left and Right skip 10 seconds, and a click on the bar jumps.
+
+The world is only stored as its number and settings, so a change to the terrain generator makes older recordings unplayable.
+
+The older text interface is still there for machines without a desktop: `roverluna --terminal`. It also has the body designer
+and fleets of several rovers.
+
+**Messages.** Roverlings write down what they find, in plain sentences such as "The cave narrows to 3.1 m. 64 m from the rover,
+12 m below it." A message waits on the roverling until it has a radio path to the rover. Roverlings that meet swap copies, so one
+can carry out what another wrote, and what only a lost roverling holds never arrives. The window lists the latest messages with
+whether each was received (M hides them). The sentences come from fixed templates filled in with lidar measurements.
+
+**The great hub** (`hub-cave`, 96 m or larger) is a designed cave: one way in, a long tunnel down to a hall about 27 m across, and
+four ways on. The Well goes down to the deepest point, about 25 m underground. The Narrows squeeze through to a hidden chamber. The
+Gallery is broad, with pillars. The Balcony is the longest, and climbs back up. The cave number turns, mirrors and bends it.
 
 A short speech bubble follows the scout that makes a terrain observation for 12 simulated seconds. The terminal sidebar retains the latest three findings. Live surveys and the 3D watch window save timestamped field logs under `runs/observations/`. Each line identifies the team and scout, estimated position in metres, label and supporting measurements. The `mission --report` JSON includes `summary.observations`. Study replays let you jump to observations from the event list.
 
@@ -36,13 +47,9 @@ Teams share maps when they are in radio contact. Robots of different rovers do n
 they do drive around each other's parked rovers. Many rovers run slower than the chosen speed, and the real rate is shown.
 Two full teams on a 128 m map run at about 2.5 times real time on the 8 GB GPU it was written on.
 
-The other entries in the menu are the commands below, as forms with every option. From a world, W, D and F open the forms to
-watch, drive or film a mission on that same world. A command's output appears in the interface, S stops it, and O opens the
-page or video that it made.
-
 ### Commands
 
-The same things from the command line:
+You do not need these to use roverluna. They are for scripts, training and studies:
 
 ```bash
 roverluna watch                          # watch one rover live in 3D on new random terrain
@@ -52,10 +59,10 @@ roverluna plan                           # create lunar-planner.html for your br
 roverluna plan --serve                   # evaluate the whole fleet from a local browser
 roverluna study examples/smoke.json       # compare a connected scout with a radio outage
 roverluna evaluate                       # score the policy on maps it has never seen
-roverluna train --minutes 14             # train your own
+roverluna train --task frontier --minutes 14  # train a cave driver
 ```
 
-`--terrain` is `cave`, `surface`, `lola` (NASA south pole) or `lola-cave`, and `--size` goes up to 128 m, the default.
+`--terrain` is `cave`, `hub-cave`, `deep-cave`, `surface`, `lola` (NASA south pole) or `lola-cave`, and `--size` goes up to 128 m, the default.
 The first use of NASA terrain downloads a 40 MB elevation map. Every command has `--help`.
 
 ### Compare engineering designs
@@ -139,7 +146,9 @@ Both models are experimental and have not been validated for flight decisions.
 
 `roverluna watch` opens a window on a random cave. The rover drives out, lowers its roverlings, and they explore.
 Beside the 3D view are the map, the share of the terrain explored, and each robot's battery, solar power and status.
-Click a robot in the list to follow it.
+Click a robot in the list to follow it. Cyan edges mark unexplored openings. Coral marks a rejected probe or a
+confirmed hazard. Gold diamonds mark rendezvous points and a star identifies the leader of a disconnected group.
+Older recordings keep their original map and status information.
 
 | Key | |
 |---|---|
@@ -148,6 +157,7 @@ Click a robot in the list to follow it.
 | A, O | Automatic camera, view from above |
 | Space, Up, Down | Pause, faster, slower |
 | N | New random terrain |
+| H, Escape | Hide the key list, back to the menu |
 
 Use `--terrain surface`, `lola` or `lola-cave` for other places, and `--seed` to see the same terrain again.
 
@@ -172,14 +182,49 @@ surface above it count separately. It uses the simulator's true terrain, which t
 
 ## How the driving works
 
-1. **Mapping** (`mapping.py`): each roverling builds its own map from lidar, and swaps it with roverlings it can hear.
-2. **Exploring** (`mapping.py`, `mission.py`): roverlings head for the edge of the known map. Linked roverlings split up targets.
-   The map has two levels, so a cave and the surface above it do not get mixed up. In caves the team knows the lie of the
-   land from orbit and where the ramp is, and nothing else.
-3. **Driving** (`ppo.py`): a small neural network, trained with PPO, turns lidar and a nearby waypoint into wheel commands.
-4. **Safety** (`safety.py`): a separate layer can slow, stop or turn any driver near walls, ledges and rocks.
+Each mission uses one rover and one to four roverlings. Each scout builds a two-level map from LiDAR scans and
+odometry at 5 Hz. In caves the scouts start with a low-resolution elevation map and a hint about the entrance.
+They follow the shared ramp, then rank openings by width, evidence of continuation, depth and travel cost.
+Failed probes are shared at the next radio exchange. A temporary block expires after 30 seconds and repeated
+failures double that delay. Confirmed hazards remain blocked.
 
-The policy only ever sees onboard sensor data, never the simulator's true state.
+The rover coordinates the connected team. A group behind rock elects a local leader using battery surplus,
+temperature and radio links. Every two seconds, or after a change in contact or progress, the leader splits
+scouts among branches using travel distances on the shared map. Each scout remembers its branch and up to
+four rendezvous points. It steers locally between decisions, including through radio outages.
+
+The scout changes from exploration to relocation for regrouping or return. The return deadline uses the mapped
+route to the rover. The scout follows known ground toward its assigned surface berth and reports **Finished**
+after it parks and uploads its map and notes. A scout under the rover in a tube still has to climb the ramp.
+
+### Training and promotion
+
+`roverluna train` defaults to recurrent frontier PPO with the safety shield on. The 1,795 inputs consist of the
+593 navigation features, mode and caution, and a heading-up 20 × 20 sketch covering 10 m. Its channels show
+known floor and wheel tracks, obstacles and slip, and active frontiers. The frontier channel goes dark during
+relocation. The legacy `nav` and `explore` tasks remain available. A frontier ONNX model accepts the sketch and
+a recurrent state. `Pilot.tick(goal)` uses relocation mode and `Pilot.explore_step()` picks a local opening.
+
+```bash
+roverluna train --task frontier --world-size 96 --envs 24 --maps 18 --minutes 14 --out runs/frontier
+roverluna improve --candidate-init runs/frontier/policy.pt --world-size 96 --energy-stress \
+  --mission-seconds 480 --generations 1 --out runs/frontier-gate
+```
+
+Use `--init` to resume training or transfer LiDAR encoders. With a feedforward navigation teacher,
+`--imitate-updates 600` also transfers steering on sampled observations before PPO. Without `--init`,
+the same option teaches forward-only pure pursuit from the onboard compass. Reduce `--envs` if
+the two-level maps exceed device memory. The default training mix includes five caves per surface world.
+The hub needs at least 96 m. Smaller maps substitute a deep cave, as do offline runs missing the LOLA file.
+
+Improvement compares policies on identical held-out terrain seeds. It rewards passable square metres received
+by the rover, cave expansion per active minute and surface returns. It penalizes stagnation, unproductive
+motion, shield interventions and motor energy per square metre. The simulator's reachable-area percentages
+are for observers only. Promotion also checks tip rate, mobility and return rate. Inspect `progress.md`,
+`ledger.jsonl` and each generation's `gate.json`. Reusing an output directory resumes its champion and
+failure bank. Add `--publish` to install a promoted checkpoint, ONNX model and explorer settings under
+`policies/`. The [frontier validation report](reports/frontier-validation.md) covers paired missions,
+radio blackouts and docking outcomes.
 
 ## Results
 

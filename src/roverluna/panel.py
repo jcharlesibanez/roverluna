@@ -12,7 +12,8 @@ COLORS = [(245, 158, 66), (86, 180, 233), (120, 200, 120), (230, 120, 180)]
 WHITE, SOFT, DIM = (240, 240, 240), (190, 190, 198), (60, 62, 70)
 PHASES = ["Driving out", "Lowering roverlings", "Releasing roverlings", "Exploring"]
 WIDTH, HEIGHT = 400, 720  # at scale 1
-TROUBLE = ("Tipped over", "Out of power")
+TROUBLE = ("Tipped over", "Out of power", "Disabled")
+EDGE, TABOO, RALLY = (90, 245, 255), (255, 75, 75), (255, 213, 100)
 ROWS_Y, ROW_H = 506, 41
 
 
@@ -27,6 +28,8 @@ def headline(row):
         return "All roverlings are out of action"
     if row["phase"] == 3 and all(s in TROUBLE + ("Finished",) for s in crew):
         return "Exploration finished"
+    if "Returning" in crew and all(s in TROUBLE + ("Returning", "Finished") for s in crew):
+        return "Returning to the rover"
     return PHASES[row["phase"]]
 
 
@@ -63,9 +66,12 @@ class Panel:
         p, K = self.p, self.K
         m, n = self.ground.copy(), seen.shape[0]
         cell = lambda v: np.minimum((v / RES).astype(int), n - 1)
-        who = seen[np.ix_(cell(self.iy), cell(self.ix))]
+        layer = seen[np.ix_(cell(self.iy), cell(self.ix))]
+        who = layer & 63
         for s in range(K):
             m[who == s + 1] = 0.6 * m[who == s + 1] + 0.4 * np.array(COLORS[s])
+        m[layer & 64 != 0] = EDGE
+        m[layer & 128 != 0] = TABOO
         tile = Image.fromarray(m.astype(np.uint8))
         d = ImageDraw.Draw(tile)
         at = lambda q: ((q[0] - self.x0) / self.span * self.side, self.side - (q[1] - self.y0) / self.span * self.side)
@@ -79,6 +85,9 @@ class Panel:
                 for b in range(a + 1, K + 1):
                     if row["links"][a, b]:
                         d.line([at(pos[a]), at(pos[b])], fill=(200, 200, 210), width=1)
+        for point in row.get("rallies", ()):
+            (x, y), r = at(point), p(6)
+            d.polygon([(x-r, y), (x, y-r), (x+r, y), (x, y+r)], fill=RALLY, outline=(30, 22, 8))
         x, y = at(pos[0])
         d.rectangle([x - p(7), y - p(7), x + p(7), y + p(7)], fill=(235, 235, 240), outline=(0, 0, 0))
         for s in range(1, K + 1) if live else ():
@@ -103,6 +112,9 @@ class Panel:
         if cave == cave:
             text(L, 474, f"Surface {100 * out:.0f}%", 15, SOFT)
             text(p(110), 474, f"Cave {100 * cave:.0f}%", 15, SOFT)
+        if "open_frontiers" in row:
+            text(R, 474, f"{row['open_frontiers']} openings", 15, EDGE, "ra")
+        leaders = row.get("leaders", ())
         for s, name in enumerate(names(K)):
             y, soc = ROWS_Y + s * ROW_H, float(row["soc"][s])
             c = (235, 235, 240) if s == 0 else COLORS[s - 1]
@@ -110,6 +122,12 @@ class Panel:
                 d.rectangle([p(6), p(y - 4), p(WIDTH - 6), p(y + ROW_H - 6)], fill=(38, 41, 50))
             status = row["status"][s]
             text(L, y, name, 15, c)
+            if s and len(leaders) >= s and leaders[s-1] == s:
+                # Draw a star explicitly because Pillow's default font lacks ★.
+                a = np.arange(10) * np.pi / 5 - np.pi / 2
+                r = np.tile([p(8), p(3)], 5)
+                d.polygon(list(zip(p(110) + r * np.cos(a), p(y+8) + r * np.sin(a))), fill=RALLY)
+                text(p(123), y, "Leader", 13, RALLY)
             text(R, y, status, 15, (255, 110, 90) if status in TROUBLE else SOFT, "ra")
             self._bar(d, L, p(y + 21), p(214), p(9), soc, (235, 80, 70) if soc < 0.2 else c)
             text(p(222), y + 17, f"{100 * soc:.0f}%", 15)

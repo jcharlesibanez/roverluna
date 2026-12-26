@@ -55,3 +55,32 @@ def test_headline_reports_how_it_ends(show):
     row = dict(show.now, phase=3, status=["Parked", "Finished", "Tipped over", "Finished"])
     assert headline(row) == "Exploration finished"
     assert headline(dict(row, status=["Parked"] + ["Tipped over"] * 3)) == "All roverlings are out of action"
+
+
+
+def test_frontier_map_and_legacy_tape(show, tmp_path):
+    import json
+    from roverluna.panel import EDGE, RALLY, TABOO
+    from roverluna.tape import Tape, load_tape
+
+    seen = show.mission.frontier_overlay()
+    assert seen.dtype == np.uint8
+    assert np.array_equal(seen & 63, show.mission.seen_by())
+    row = dict(show.now, leaders=[1, 1, 1], rallies=[[12, 12, 0]], open_frontiers=2)
+    seen[12:18, 10:18] = 64
+    seen[12:18, 20:28] = 128
+    panel = Panel(show.world, 3)
+    img = np.asarray(panel.draw(row, seen, np.zeros((0, 4, 2))))
+    for color in EDGE, TABOO, RALLY:
+        assert (img == color).all(-1).any()
+    tape = Tape(show.world, dict(body=show.body.to_dict()))
+    tape.add(row, seen)
+    folder = tape.save(root=tmp_path)
+    _, rows, maps = load_tape(folder)
+    assert rows[0]["leaders"] == [1, 1, 1] and np.array_equal(maps.at(row["t"]), seen)
+    file = folder / "info.json"
+    data = json.loads(file.read_text())
+    del data["telemetry"]
+    file.write_text(json.dumps(data))
+    _, rows, _ = load_tape(folder)
+    assert panel.draw(rows[0], seen & 63, np.zeros((0, 4, 2))).size == (400, 720)

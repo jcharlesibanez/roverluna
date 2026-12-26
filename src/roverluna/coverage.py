@@ -97,3 +97,21 @@ class Delivery:
             layer = int(science["layer"] == "cave")
             scores["science_pct"] = 100 * count(verified[:, layer] & mask) / count(ground[:, layer] & mask)
         return scores
+
+
+class MissionObserver:
+    """Optional truth-based telemetry, isolated from decisions and learning."""
+
+    def __init__(self, worlds, starts, n, device):
+        self.coverage = Coverage(worlds, starts, n, device)
+        self.delivery = Delivery(self.coverage)
+
+    def summary(self, mission):
+        def share(v):
+            return [None if x != x else round(100 * float(x), 1) for x in v]
+        every, _, cave = self.coverage(mission.map)
+        delivery = Delivery.scores([self.delivery])
+        return dict(recovered_percent=share(delivery["recovered_pct"] / 100),
+                    recovered_cave_percent=share(delivery["recovered_cave_pct"] / 100),
+                    verified_percent=share(delivery["verified_pct"] / 100),
+                    explored_percent=share(every), cave_percent=share(cave))

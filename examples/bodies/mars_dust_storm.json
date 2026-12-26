@@ -1,0 +1,16 @@
+{
+  "schema": "roverluna.body.v1",
+  "extends": "mars",
+  "id": "mars-dust-storm",
+  "name": "Mars (Dust Storm)",
+  "description": "Martian regional dust storm: attenuated direct sun, strong diffuse skylight, and heavy amber haze.",
+  "atmosphere": {
+    "optical_depth": 2.4,
+    "sky_diffuse_fraction": 0.7,
+    "convection_w_m2_k": 1.6
+  },
+  "appearance": {
+    "haze_density": 0.014,
+    "sky_rgb": [0.78, 0.44, 0.24]
+  }
+}

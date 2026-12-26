@@ -41,10 +41,12 @@ class SafetyShield:
         self.anchor = z(2)
         self.speed = z()  # last speed sent
         self.interventions = z()
+        self.blocked, self.ledge_detected = z().bool(), z().bool()
         self.turn = torch.ones(*shape, device=device)
 
     def reset(self, idx):
-        for t in (self.stuck_time, self.backoff, self.held, self.escape, self.speed, self.interventions):
+        for t in (self.stuck_time, self.backoff, self.held, self.escape, self.speed, self.interventions,
+                  self.blocked, self.ledge_detected):
             t[idx] = 0
         self.anchor[idx] = 1e6
 
@@ -93,6 +95,8 @@ class SafetyShield:
         # up_x < 0 means the nose points uphill.
         pitched = (-up[..., 0] * sign) > 0.30
         ledge = torch.where(pitched, 99.0, ledge)  # with the nose up, the beams cannot judge the ground ahead
+        self.ledge_detected = (ledge <= STOP_AT) & (v > 0)
+        self.blocked = self.ledge_detected | ((wall <= STOP_AT) & (v > 0))
         d = torch.minimum(wall, ledge)
         room = ((d - STOP_AT) / (SLOW_AT - STOP_AT)).clamp(0, 1)
         vmax = torch.where(d < SLOW_AT, 0.08 * (d > STOP_AT) + 0.42 * room, torch.full_like(v, 1.0))

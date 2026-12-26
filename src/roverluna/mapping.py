@@ -6,13 +6,15 @@ one roverling and holds only what that roverling has seen or been sent by radio.
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 import warp as wp
 
-from .sensors import MAX_RANGE, SensorFrame, level_points
+from .sensors import N_AZ, SKETCH_N, SKETCH_RES, SensorFrame, level_points
 
 RES = 0.25  # m per map cell
 MAP_RANGE = 7.0  # m: beyond this, returns are too sparse to map
@@ -29,7 +31,7 @@ class ExplorerConfig:
     gain_w: float = 14.0
     spread: float = 5.0
     spread_w: float = 30.0
-    depth_w: float = 12.0
+    depth_w: float = 22.0
     slip_w: float = 18.0
     sun_w: float = 4.0
     lookahead_min: float = 1.3
@@ -38,6 +40,12 @@ class ExplorerConfig:
 
     def to_dict(self):
         return asdict(self)
+
+    @classmethod
+    def published(cls):
+        """Load the explorer settings promoted with the installed driver, if present."""
+        path = Path(__file__).resolve().parents[2] / "policies" / "explorer.json"
+        return cls.from_dict(json.loads(path.read_text())) if path.is_file() else cls()
 
     @classmethod
     def from_dict(cls, data):
@@ -58,12 +66,49 @@ class LidarMap:
         self.bad = torch.zeros(batch, self.n, self.n, device=device)  # places where the roverling got stuck
         self.friction = torch.zeros(batch, self.n, self.n, device=device)  # observed slip / shield-override friction [0, 1]
         self.lit = torch.zeros(batch, self.n, self.n, device=device)  # observed sunlit ground [0, 1]
+        self.taboo = torch.zeros_like(self.lo)
+        self.taboo_until = torch.zeros_like(self.lo)
+        self.taboo_strikes = torch.zeros_like(self.lo, dtype=torch.int16)
+        self.ray_void = torch.zeros_like(self.lo)
         self.roofed = None  # optional (B,) mask of maps that may have rock overhead
         self.split = None  # optional (B // 2, n, n) heights: even maps keep only ground above them, odd maps ground below
 
     def reset(self, idx):
         self.lo[idx], self.hi[idx], self.been[idx], self.bad[idx], self.mine[idx] = BIG, -BIG, False, 0.0, False
         self.friction[idx], self.lit[idx] = 0.0, 0.0
+
+        for layer in (self.taboo, self.taboo_until, self.taboo_strikes, self.ray_void):
+            layer[idx] = 0
+
+    def mark_taboo(self, b_idx, xy_m, now_s, hard=False, radius_m=1.0):
+        """Suppress a failed threshold. Soft strikes back off 30, 60, 120 ... seconds."""
+        rows = torch.as_tensor(b_idx, device=self.dev).long().reshape(-1)
+        xy = torch.as_tensor(xy_m, device=self.dev).reshape(-1, 2)
+        r = int(radius_m / RES)
+        a = torch.arange(-r, r + 1, device=self.dev)
+        dy, dx = torch.meshgrid(a, a, indexing="ij")
+        sel = (dx.square() + dy.square()) * RES**2 <= radius_m**2
+        x, y = self.cell(xy).unbind(1)
+        y, x = y[:, None] + dy[sel], x[:, None] + dx[sel]
+        valid = (x >= 0) & (y >= 0) & (x < self.n) & (y < self.n)
+        k = (rows[:, None].expand_as(x)[valid], y[valid], x[valid])
+        count = self.taboo_strikes[k].clamp(max=32766) + 1
+        self.taboo_strikes[k] = count
+        def expand(v):
+            return torch.as_tensor(v, device=self.dev).reshape(-1, 1).expand_as(x)[valid]
+        permanent = expand(hard).bool() | (self.taboo_until[k] >= 1e8)
+        self.taboo[k] = torch.where(permanent, 1., (0.5 + 0.25 * count.float()).clamp(max=1))
+        expiry = expand(now_s) + 30 * torch.exp2((count.float() - 1).clamp(max=20))
+        self.taboo_until[k] = torch.where(permanent, 1e9, torch.maximum(self.taboo_until[k], expiry))
+
+    def active_taboo(self, now_s):
+        if isinstance(now_s, torch.Tensor) and now_s.ndim:
+            now_s = now_s.reshape(-1).repeat_interleave(self.B // now_s.numel())[:, None, None]
+        return self.taboo * (self.taboo_until > now_s)
+
+    def frontier_mask(self, now_s=0., keepout_mask=None, focus_mask=None):
+        cost, _, near = self.cost(now_s=now_s)
+        return _boundary(self, cost, near, ~near, now_s, focus_mask, keepout_mask)
 
     def cell(self, xy):
         return (xy / RES).long().clamp(0, self.n - 1)
@@ -97,6 +142,17 @@ class LidarMap:
         if self.split is not None:
             row = torch.arange(self.B, device=self.dev)
             on = on & ((pos[:, 2] - 0.17 < self.split[row // 2, g[:, 1], g[:, 0]]) == (row % 2 == 1))
+        # Trace only the two near-horizontal rings. A ray crossing a cell is evidence
+        # of continuation, never a ground measurement or permission to drive.
+        rings = slice(-3 * N_AZ, -N_AZ)
+        dist = frame.ranges[:, rings]
+        t = torch.arange(RES, MAP_RANGE + RES, RES, device=self.dev) / dist[..., None].clamp(min=RES)
+        rx = pos[:, None, 0:1] + (x[:, rings] - pos[:, 0:1])[..., None] * t
+        ry = pos[:, None, 1:2] + (y[:, rings] - pos[:, 1:2])[..., None] * t
+        clear = (on[:, None] & (dist >= MAP_RANGE))[..., None] & (rx >= 0) & (ry >= 0)
+        clear &= (rx < self.n * RES) & (ry < self.n * RES)
+        cells = self.cell(ry) * self.n + self.cell(rx)
+        self.ray_void.flatten(1).scatter_reduce_(1, cells.flatten(1), clear.float().flatten(1), "amax")
         b = torch.nonzero(on)[:, 0]
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
@@ -125,6 +181,9 @@ class LidarMap:
             self.friction[k], self.lit[k] = friction, lit
             self._clear_overhangs(k)
 
+        for layer in (self.taboo, self.taboo_until, self.taboo_strikes, self.ray_void):
+            layer[i] = layer[j] = torch.maximum(layer[i], layer[j])
+
     def mark_experience(self, idx, xy, friction_val, lit_val):
         """Record live wheel slip / shield friction and sunlight at the scout's current cell."""
         if len(idx) == 0:
@@ -146,7 +205,7 @@ class LidarMap:
     def area(self):
         return self.known.flatten(1).sum(1).float() * RES * RES
 
-    def cost(self, slip_w=18.0, sun_w=0.0):
+    def cost(self, slip_w=18.0, sun_w=0.0, now_s=0.0):
         """Travel cost per cell: low on smooth ground, BIG where the roverling must not go."""
         known = self.known
         if self.roofed is not None:
@@ -178,7 +237,9 @@ class LidarMap:
         elif sun_w:
             c = (c - sun_w * self.lit).clamp(min=0.5)
         c = torch.where(fat & ~self.been, 60.0, c)
-        c = torch.where(wall, BIG, c)
+        c = torch.where(self.been & (self.friction < 0.25), (0.75 * c).clamp(min=0.5), c)
+        c = c + 45.0 * self.active_taboo(now_s)
+        c = torch.where(wall | (self.taboo_until >= 1e8), BIG, c)
         return torch.where(near, c, BIG), h, near
 
 
@@ -282,7 +343,7 @@ def lookahead(path, dist_m):
     return (path[:, k].float() + 0.5) * RES
 
 
-def adaptive_lookahead(path, cost=None, lo=1.3, hi=2.6):
+def adaptive_lookahead(path, cost=None, lo=1.3, hi=2.6, probing=None):
     """Shorten lookahead on sharp turns or high-cost rough ground; lengthen on smooth straight paths."""
     steps = path.shape[1] - 1
     if steps < 2:
@@ -299,6 +360,8 @@ def adaptive_lookahead(path, cost=None, lo=1.3, hi=2.6):
         c_along = cost[b, path[..., 1], path[..., 0]].clamp(max=60.0).mean(dim=1)
         smooth = (1.0 - (c_along - 1.5) / 18.0).clamp(0.0, 1.0)
     dist = lo + (hi - lo) * straight * smooth
+    if probing is not None:
+        dist = torch.where(probing, 0.95 + 0.4 * straight * smooth, dist)
     k = (dist / RES).round().long().clamp(1, steps)
     row = torch.arange(path.shape[0], device=path.device)
     return (path[row, k].float() + 0.5) * RES
@@ -311,9 +374,9 @@ class Navigator:
         self.map, self.look, self.vmax = lmap, look, vmax
         self.V = None
 
-    def plan(self, goal_xy, optimistic=True):
+    def plan(self, goal_xy, optimistic=True, now_s=0.):
         """Plan to a goal. Unknown ground is assumed passable, at a price."""
-        cost, _, near = self.map.cost()
+        cost, _, near = self.map.cost(now_s=now_s)
         if optimistic:
             cost = torch.where(near, cost, 3.0)
         cell = self.map.cell(goal_xy)
@@ -343,16 +406,72 @@ def pursue(g, vmax=0.42):
     return torch.stack([v, (1.8 * a).clamp(-1.0, 1.0)], -1)
 
 
-def frontiers(lmap: LidarMap, bounds=1.5):
-    """Reachable-looking cells on the edge of the unknown."""
-    cost, _, near = lmap.cost()
-    unknown = ~near
-    edge = F.max_pool2d(unknown[:, None].float(), 3, 1, 1)[:, 0] > 0
-    gain = F.avg_pool2d(unknown[:, None].float(), 9, 1, 4)[:, 0]
-    f = edge & near & (cost < 40) & (gain > 0.3)
-    m = int(bounds / RES) + 1
-    f[:, :m], f[:, -m:], f[:, :, :m], f[:, :, -m:] = False, False, False, False
-    return f, gain, cost
+def _boundary(grid, cost, near, unknown, now_s, focus=None, keepout=None):
+    edge = F.max_pool2d(unknown.float(), 3, 1, 1) > 0
+    mask = near & edge & (cost < 40) & (grid.active_taboo(now_s) == 0)
+    if focus is not None:
+        mask &= focus.reshape_as(mask) > 0
+    if keepout is not None:
+        mask &= ~keepout.reshape_as(mask)
+    # Array safety only. No inferred rock or forbidden zone at a world boundary.
+    mask[:, :2] = mask[:, -2:] = mask[:, :, :2] = mask[:, :, -2:] = False
+    return mask
+
+
+@dataclass
+class Portals:
+    boundary: torch.Tensor
+    peaks: torch.Tensor
+    gain: torch.Tensor
+    span: torch.Tensor
+
+
+def _portals(grid, cost, near, unknown, now_s, focus=None, keepout=None):
+    """Measure contiguous cross-sections normal to the local unknown gradient.
+    Work only on edge pixels. A wall terminates a span even if more floor lies behind it.
+    """
+    edge = _boundary(grid, cost, near, unknown, now_s, focus, keepout)
+    b, y, x = edge.nonzero(as_tuple=True)
+    dev, n = cost.device, grid.n
+    offsets = torch.tensor([(i, j) for i in range(-1, 2) for j in range(-1, 2) if i or j], device=dev)
+    ns = unknown[b[:, None], y[:, None] + offsets[:, 1], x[:, None] + offsets[:, 0]]
+    grad = (ns[..., None] * offsets).sum(1).float()
+    # For isolated gaps with cancelling normals use the first unknown neighbour.
+    grad = torch.where((grad == 0).all(1, keepdim=True), offsets[ns.float().argmax(1)], grad)
+    normal = grad / grad.abs().amax(1, keepdim=True).clamp(min=1)
+    tangent = torch.stack([-normal[:, 1], normal[:, 0]], 1)
+    step = torch.arange(1, 9, device=dev)
+    origin = torch.stack((x, y), 1)
+    def sample(layer, direction):
+        q = origin[:, None] + (direction[:, None] * step[None, :, None]).round().long()
+        i, j = q.clamp(0, n - 1).unbind(-1)
+        return layer[b[:, None], j, i]
+    def run(layer, direction):
+        return sample(layer, direction).float().cumprod(1).sum(1)
+    # Include the soft clearance buffer in physical width, but require a
+    # passable centre. The buffer already accounts for the vehicle half-width.
+    floor = near & (cost < BIG / 2) & (grid.active_taboo(now_s) == 0)
+    left, right = run(floor, tangent), run(floor, -tangent)
+    width = RES * (1 + left + right) * tangent.norm(dim=1)
+    depth = run(unknown, normal) / len(step)
+    void = torch.maximum(grid.ray_void[b, y, x], sample(grid.ray_void, normal).amax(1))
+    gain = torch.zeros_like(cost)
+    span = torch.zeros_like(cost)
+    span[b, y, x] = width
+    gain[b, y, x] = 0.55 * width.clamp(max=2.5) / 2.5 + 0.45 * (0.65 * depth + 0.35 * void)
+    edge &= span >= 0.75
+    # Break flat plateaux deterministically, favouring the centre of a mouth.
+    rank = torch.zeros_like(cost)
+    rank[b, y, x] = gain[b, y, x] + 0.002 * torch.minimum(left, right) + ((x * 31 + y * 17) % 101) * 1e-6
+    rank *= edge
+    peaks = edge & (rank == F.max_pool2d(rank, 5, 1, 2))
+    return Portals(edge, peaks, gain, span)
+
+
+def frontiers(lmap: LidarMap, now_s=0.):
+    cost, _, near = lmap.cost(now_s=now_s)
+    portals = _portals(lmap, cost, near, ~near, now_s)
+    return portals.peaks, portals.gain, cost
 
 
 def _paint_swath(pts_xy, pts_lv, n, radius_cells, device):
@@ -372,35 +491,37 @@ def _paint_swath(pts_xy, pts_lv, n, radius_cells, device):
     return swath
 
 
-def _trace_two_level(D_pair, h_pair, start_xy, start_lv, max_steps=80):
-    """Descend a single scout's (2, n, n) distance field from target back to the scout."""
-    n = D_pair.shape[-1]
-    dev = D_pair.device
-    off = torch.tensor([[x, y] for y in (-1, 0, 1) for x in (-1, 0, 1)], device=dev)
-    c = start_xy.clone()
-    lv = int(start_lv)
-    xs, lvs = [c], [lv]
-    cur_val = float(D_pair[lv, c[1], c[0]])
-    for _ in range(max_steps):
-        if cur_val <= 1.0:
-            break
-        q = (c[None] + off).clamp(0, n - 1)
-        same = D_pair[lv, q[:, 1], q[:, 0]]
-        o = 1 - lv
-        joined = (h_pair[o, q[:, 1], q[:, 0]] - h_pair[lv, c[1], c[0]]).abs() < LINK
-        other = torch.where(joined, D_pair[o, q[:, 1], q[:, 0]], torch.full_like(same, 2 * BIG))
-        cand = torch.cat([same, other], 0)
-        best_i = int(cand.argmin())
-        best_val = float(cand[best_i])
-        if best_val >= cur_val - 1e-3:
-            break
-        cur_val = best_val
-        c = q[best_i % 9]
-        if best_i >= 9:
-            lv = o
-        xs.append(c)
-        lvs.append(lv)
-    return torch.stack(xs, 0), torch.tensor(lvs, dtype=torch.long, device=dev)
+@wp.kernel
+def _trace_route(distance: wp.array3d(dtype=wp.float32), height: wp.array3d(dtype=wp.float32),
+                 x0: int, y0: int, level: int, path: wp.array2d(dtype=wp.int32)):
+    """Keep the short serial traceback on device, avoiding a host wait at every cell."""
+    x, y, lv = int(x0), int(y0), int(level)
+    for t in range(path.shape[0]):
+        path[t, 0] = x
+        path[t, 1] = y
+        path[t, 2] = lv
+        best = distance[lv, y, x]
+        nx, ny, nl = x, y, lv
+        if best > 1.0:
+            for l in range(2):
+                for j in range(-1, 2):
+                    for i in range(-1, 2):
+                        xx, yy = x + i, y + j
+                        if xx < 0 or yy < 0 or xx >= distance.shape[2] or yy >= distance.shape[1]:
+                            continue
+                        if l != lv and wp.abs(height[l, yy, xx] - height[lv, y, x]) >= float(LINK):
+                            continue
+                        if distance[l, yy, xx] < best:
+                            best = distance[l, yy, xx]
+                            nx, ny, nl = xx, yy, l
+        x, y, lv = nx, ny, nl
+
+
+def _trace_two_level(D_pair, h_pair, x, y, start_lv, max_steps=80):
+    path = torch.empty((max_steps + 1, 3), dtype=torch.int32, device=D_pair.device)
+    wp.launch(_trace_route, 1, [wp.from_torch(D_pair), wp.from_torch(h_pair), x, y, start_lv],
+              [wp.from_torch(path)], device=str(path.device))
+    return path[:, :2].long(), path[:, 2].long()
 
 
 def _share_out(score, pos_xy, groups, spread, spread_w):
@@ -427,14 +548,14 @@ def _share_out(score, pos_xy, groups, spread, spread_w):
     return target, level, found
 
 
-def choose_frontiers(lmap, pos_xy, groups, spread=5.0, gain_w=14.0, spread_w=30.0, depth_w=0.0, datum=None):
+def choose_frontiers(lmap, pos_xy, groups, spread=5.0, gain_w=14.0, spread_w=30.0, depth_w=0.0, datum=None, now_s=0.):
     """Pick a frontier for every roverling. Returns target xy, a found flag, and the travel cost from each roverling.
 
     Roverlings in the same radio group (equal `groups` value) choose in turn, and each avoids the area that
     the ones before it have claimed. A roverling alone in its group simply takes its own best target.
     depth_w > 0 favours ground below `datum`, which leads the team down into a cave.
     """
-    f, gain, cost = frontiers(lmap)
+    f, gain, cost = frontiers(lmap, now_s)
     B, n = f.shape[0], f.shape[-1]
     start = lmap.cell(pos_xy)
     seed = torch.zeros_like(f)
@@ -472,6 +593,27 @@ class TwoLevelMap:
     def update(self, frame, dirs, sensor, active):
         self.grid.update(frame.map(lambda t: t.repeat_interleave(2, 0)), dirs, sensor, active.repeat_interleave(2))
 
+    def receive(self, source, connected):
+        """Archive only maps received over live radio. No reverse link to independent scouts."""
+        k = source.B // self.B
+        for world, senders in enumerate(connected.view(self.B, k).tolist()):
+            for i, linked in enumerate(senders):
+                if not linked:
+                    continue
+                a = slice(2 * world, 2 * world + 2)
+                start = 2 * (world * k + i)
+                b = slice(start, start + 2)
+                self.split[world] = source.split[world * k + i]
+                g, src = self.grid, source.grid
+                lo = torch.minimum(g.lo[a], src.lo[b])
+                hi = torch.maximum(torch.where(g.hi[a] < lo + HEADROOM, g.hi[a], -BIG),
+                                   torch.where(src.hi[b] < lo + HEADROOM, src.hi[b], -BIG))
+                g.lo[a], g.hi[a] = lo, hi
+                g._clear_overhangs(a)
+                for name in ("been", "bad", "friction", "lit", "taboo", "taboo_until", "taboo_strikes", "ray_void"):
+                    layer = getattr(g, name)
+                    layer[a] = torch.maximum(layer[a], getattr(src, name)[b])
+
     def mark_experience(self, pos, active, friction_val, lit_val):
         b = torch.nonzero(active)[:, 0]
         if len(b) == 0:
@@ -505,9 +647,48 @@ class TwoLevelMap:
         """Seen first-hand on either level: (B, n, n)."""
         return self.grid.mine.view(self.B, 2, self.n, self.n).any(1)
 
-    def survey(self, slip_w=18.0, sun_w=0.0, keepout_mask=None):
+    def reset(self, idx):
+        idx = torch.arange(self.B, device=self.dev)[idx]
+        self.grid.reset(2 * idx)
+        self.grid.reset(2 * idx + 1)
+
+    def mark_taboo(self, b_idx, level, xy_m, now_s, hard=False, radius_m=1.0):
+        b = torch.as_tensor(b_idx, device=self.dev)
+        self.grid.mark_taboo(2 * b + level, xy_m, now_s, hard, radius_m)
+
+    def frontier_mask(self, now_s=0., keepout_mask=None, focus_mask=None, survey=None):
+        cost, _, near, unknown = survey if survey is not None else self.survey(now_s=now_s)
+        return _boundary(self.grid, cost, near, unknown, now_s, focus_mask, keepout_mask)
+
+    def portals(self, now_s=0., focus_mask=None, keepout_mask=None, survey=None):
+        cost, _, near, unknown = survey if survey is not None else self.survey(now_s=now_s, keepout_mask=keepout_mask)
+        return _portals(self.grid, cost, near, unknown, now_s, focus_mask, keepout_mask)
+
+    def portal_caution(self, pos_xy, level, target_xy, target_level, now_s=0., portals=None, exploring=True):
+        p = portals if portals is not None else self.portals(now_s)
+        x, y = self.cell(target_xy).unbind(1)
+        k = self.index(target_level)
+        span = p.span[k, y, x]
+        dist = (target_xy - pos_xy).norm(dim=1)
+        narrow = (span > 0) & (span < 1.5)
+        probing = (dist <= 2.2) & exploring & p.boundary[k, y, x] & (~self.grid.been[k, y, x] | narrow)
+        # Also slow when traversing a previously mapped constriction, in either mode.
+        direction = (target_xy - pos_xy) / dist[:, None].clamp(min=1e-5)
+        normal = torch.stack([-direction[:, 1], direction[:, 0]], 1)
+        side = torch.tensor([-1., 1.], device=self.dev)
+        offset = side[:, None] * torch.arange(1, 7, device=self.dev) * RES
+        i, j = self.cell(pos_xy[:, None, None] + normal[:, None, None] * offset[..., None]).unbind(-1)
+        rows = self.index(level)[:, None, None]
+        wall = (self.grid.hi[rows, j, i] - self.grid.lo[rows, j, i] > 0.30) | (self.grid.taboo_until[rows, j, i] >= 1e8)
+        throat = ((~wall).float().cumprod(2).sum((1, 2)) + 1) * RES
+        aperture = torch.minimum(throat, torch.where((span > 0) & (dist <= 2.2) & exploring, span, 4.0))
+        probing |= throat < 1.5
+        norm = (aperture / 2.5).clamp(0, 1)
+        return torch.where(probing, 0.50 + 0.15 * norm, 1.0), probing, norm
+
+    def survey(self, slip_w=18.0, sun_w=0.0, keepout_mask=None, now_s=0.0):
         """(cost to drive, heights for linking levels, near a return, really unexplored), each (2B, n, n)."""
-        cost, h, near = self.grid.cost(slip_w=slip_w, sun_w=sun_w)
+        cost, h, near = self.grid.cost(slip_w=slip_w, sun_w=sun_w, now_s=now_s)
         if keepout_mask is not None:
             ko = keepout_mask.view(2 * self.B, self.n, self.n)
             cost = torch.where(ko, torch.full_like(cost, BIG), cost)
@@ -517,15 +698,19 @@ class TwoLevelMap:
         goes_on = ((h.view(self.B, 2, self.n, self.n).flip(1) - self.split[:, None]).abs() < 0.8).view(h.shape)
         return cost, h, near, ~near & ~goes_on
 
-    def optimistic(self, cost, near):
-        """Costs that let a route cross unknown ground: cheaply on the surface, reluctantly through what may be rock."""
+    def optimistic(self, cost, near, surface=6.0):
+        """Costs that let a route cross unknown ground: cheaply on the surface, reluctantly through what may be rock.
+
+        surface is the cost of unknown surface. A high one keeps to known ways, such as the ramp that a teammate found.
+        """
         n0, n1 = near.view(self.B, 2, self.n, self.n).unbind(1)
-        guess = torch.stack([torch.where(n1, 30.0, 6.0), torch.full_like(n1, 60.0, dtype=torch.float32)], 1).view(cost.shape)
+        guess = torch.stack([torch.where(n1, max(30.0, surface), surface), torch.full_like(n1, 60.0, dtype=torch.float32)], 1).view(cost.shape)
         return torch.where(near, cost, guess)
 
     def choose(self, pos, groups, depth_w=0.0, hint=None, spread=5.0, gain_w=14.0, spread_w=30.0, sectors=None,
                slip_w=18.0, sun_w=0.0, sector_w=12.0, soc=None, external_claims=None, return_swaths=False, swath_m=4.0,
-               focus_mask=None, keepout_mask=None, sun_soc_threshold=0.45):
+               focus_mask=None, keepout_mask=None, sun_soc_threshold=0.45, now_s=0., survey=None, portals=None,
+               partition_mask=None, distances=None):
         """Pick frontiers on both levels using expected-information-gain discounting.
 
         Instead of blindly penalizing shared corridors (like a cave entrance or main trunk), each committed scout
@@ -535,17 +720,24 @@ class TwoLevelMap:
         Optional `keepout_mask` (B, 2, n, n) marks hard-avoidance regions as impassable (`BIG`).
         """
         sun_bias = (sun_w * (soc < sun_soc_threshold).float()).repeat_interleave(2) if (soc is not None and sun_w) else 0.0
-        cost, h, near, unknown = self.survey(slip_w=slip_w, sun_w=sun_bias, keepout_mask=keepout_mask)
-        c, k = self.cell(pos[:, :2]), self.index(self.level(pos))
-        seed = torch.zeros_like(near)
-        seed[k, c[:, 1], c[:, 0]] = True
-        D = travel_cost(cost, seed, None, h)
+        if survey is None:
+            survey = self.survey(slip_w=slip_w, sun_w=sun_bias, keepout_mask=keepout_mask, now_s=now_s)
+        cost, h, near, _ = survey
+        if portals is None:
+            portals = self.portals(now_s, focus_mask, keepout_mask, survey)
+        D = distances
+        if D is None:
+            c, k = self.cell(pos[:, :2]), self.index(self.level(pos))
+            seed = torch.zeros_like(near)
+            seed[k, c[:, 1], c[:, 0]] = True
+            D = travel_cost(cost, seed, heights=h)
 
         # Static spatial terms (transit distance, cave depth pull, entrance hint, angular sectors).
         base_score = D * RES
         if depth_w:
             deep = (self.split[:, None] + 1.7 - h.view(self.B, 2, self.n, self.n)).clamp(0, 6).view(h.shape)
-            base_score = base_score - depth_w * deep * near
+            below = self.grid.roofed[:, None, None].float()
+            base_score = base_score - depth_w * (deep + below) * near
         if hint is not None:
             g = (torch.arange(self.n, device=self.dev) + 0.5) * RES
             d = torch.full((self.B, self.n, self.n), BIG, device=self.dev)
@@ -560,56 +752,44 @@ class TwoLevelMap:
             alignment = dx * axis[:, 0, None, None] + dy * axis[:, 1, None, None]
             base_score = base_score - (sector_w * alignment / torch.hypot(dx, dy).clamp(min=1)).repeat_interleave(2, 0)
 
-        m = int(1.5 / RES) + 1
         B, n = self.B, self.n
-        cost_v = cost.view(B, 2, n, n)
-        near_v = near.view(B, 2, n, n)
-        D_v = D.view(B, 2, n, n)
-        h_v = h.view(B, 2, n, n)
-        base_v = base_score.view(B, 2, n, n)
-        raw_unk = unknown.view(B, 2, n, n)
-        if focus_mask is not None:
-            raw_unk = raw_unk & (focus_mask > 0)
-        rem_unk = raw_unk.clone()
-        if external_claims is not None:
-            rem_unk &= ~external_claims
+        eligible = portals.peaks & (D < BIG / 2)
+        if partition_mask is not None:
+            eligible &= partition_mask.view_as(eligible)
+        gain = portals.gain if focus_mask is None else portals.gain * focus_mask.view_as(cost)
+        scores = torch.where(eligible, base_score - gain_w * gain, BIG).view(B, 2, n, n)
+        # Batched solo selection for training. No per-scout host round trips.
+        if not return_swaths and external_claims is None and torch.equal(groups, torch.arange(B, device=self.dev)):
+            val, best = scores.flatten(1).min(1)
+            xy = torch.stack((best % n, (best // n) % n), 1)
+            return (xy.float() + 0.5) * RES, best // (n * n), val < BIG / 2
 
+        swaths = torch.zeros_like(scores, dtype=torch.bool)
+        claimed = torch.zeros_like(swaths) if external_claims is None else external_claims.clone()
         target = torch.zeros(B, 2, device=self.dev)
         level = torch.zeros(B, dtype=torch.long, device=self.dev)
         found = torch.zeros(B, dtype=torch.bool, device=self.dev)
-        swaths = torch.zeros(B, 2, n, n, dtype=torch.bool, device=self.dev)
-        swath_r = max(1, int(round(swath_m / RES)))
         grp_list = groups.tolist()
-
-        for i in range(B):
-            # Scouts with negative group IDs are inactive/homing/relaying and do not claim exploration frontiers.
-            if grp_list[i] < 0:
+        for i, group in enumerate(grp_list):
+            if group < 0:
                 continue
-            fw = focus_mask[i] if focus_mask is not None else None
-            for unk_src, min_gain in ((rem_unk[i], 0.15), (raw_unk[i], 0.15)):
-                u = unk_src[:, None].float()
-                edge = F.max_pool2d(u, 3, 1, 1)[:, 0] > 0
-                gain = F.avg_pool2d(u, 9, 1, 4)[:, 0]
-                f = edge & near_v[i] & (cost_v[i] < 40) & (gain > min_gain)
-                if fw is not None:
-                    f = f & (fw > 0)
-                    gain = gain * fw
-                f[:, :m], f[:, -m:], f[:, :, :m], f[:, :, -m:] = False, False, False, False
-                sc = torch.where(f & (D_v[i] < BIG / 2), base_v[i] - gain_w * gain, BIG)
-                best = int(sc.argmin())
-                if float(sc.view(-1)[best]) < BIG / 2:
-                    lv, flat_k = divmod(best, n * n)
-                    ty, tx = divmod(flat_k, n)
-                    target[i] = torch.tensor([(tx + 0.5) * RES, (ty + 0.5) * RES], device=self.dev)
-                    level[i], found[i] = lv, True
-                    pts_xy, pts_lv = _trace_two_level(D_v[i], h_v[i], torch.tensor([tx, ty], device=self.dev), lv)
-                    sw = _paint_swath(pts_xy, pts_lv, n, swath_r, self.dev)
-                    swaths[i] = sw
-                    # Discount Scout i's expected swath for remaining peers in the same radio group.
-                    for j in range(i + 1, B):
-                        if grp_list[j] == grp_list[i]:
-                            rem_unk[j] &= ~sw
-                    break
+            sc = scores[i]
+            available = sc.masked_fill(claimed[i], BIG)
+            if available.min() < BIG / 2:
+                sc = available
+            value, best = sc.flatten().min(0)
+            if value >= BIG / 2:
+                continue
+            lv, flat = divmod(int(best), n * n)
+            y, x = divmod(flat, n)
+            cell = torch.tensor([x, y], device=self.dev)
+            target[i], level[i], found[i] = (cell.float() + 0.5) * RES, lv, True
+            pair = slice(2 * i, 2 * i + 2)
+            pts, levels = _trace_two_level(D[pair], h[pair], x, y, lv)
+            swaths[i] = _paint_swath(pts, levels, n, max(1, round(swath_m / RES)), self.dev)
+            for j in range(i + 1, B):
+                if grp_list[j] == group:
+                    claimed[j] |= swaths[i]
         if return_swaths:
             return target, level, found, swaths
         return target, level, found
@@ -621,15 +801,12 @@ class TwoLevelMap:
         yy, xx = torch.meshgrid(torch.arange(n, device=self.dev), torch.arange(n, device=self.dev), indexing="ij")
         disc = torch.hypot((xx - cell[:, 0, None, None]) * RES, (yy - cell[:, 1, None, None]) * RES) < radius_m
         seeds = torch.zeros_like(near)
-        lv = torch.full((self.B,), int(goal_level), dtype=torch.long, device=self.dev)
+        lv = torch.as_tensor(goal_level, device=self.dev).long().expand(self.B)
         seeds[self.index(lv)] = disc
         # Unit cost on passable known ground; keep walls strictly impassable (BIG) and block unknown rock shortcuts.
         passable = near & (cost < BIG / 2)
-        wall = near & (cost >= BIG / 2)
-        n0, n1 = near.view(self.B, 2, n, n).unbind(1)
-        unk_cost = torch.stack([torch.where(n1, 60.0, 20.0), torch.full_like(n1, 60.0, dtype=torch.float32)], 1).view(cost.shape)
-        unit = torch.where(passable, 1.0, torch.where(wall, BIG, unk_cost))
-        return travel_cost(unit, seeds, None, h) * RES
+        unit = torch.where(passable, 1.0, BIG)
+        return travel_cost(unit, seeds & passable, None, h) * RES
 
     def descend(self, V, h, pos, steps):
         """Follow a travel-cost map downhill from pos, changing level where the ground does. (B, steps + 1, 2) cells."""
@@ -643,7 +820,59 @@ class TwoLevelMap:
             o = kk + 1 - 2 * (kk % 2)
             joined = (h[o, q[..., 1], q[..., 0]] - h[k, c[:, 1], c[:, 0]][:, None]).abs() < LINK
             other = torch.where(joined, V[o, q[..., 1], q[..., 0]], 2 * BIG)
-            i = torch.cat([same, other], 1).argmin(1)
+            value, i = torch.cat([same, other], 1).min(1)
+            # With no route, every neighbour may be BIG. Stay on the
+            # current cell instead of following an arbitrary grid diagonal.
+            i = torch.where(value < BIG, i, 4)
             c, k = q[row, i % 9], torch.where(i >= 9, o[:, 0], k)
             out.append(c)
         return torch.stack(out, 1)
+
+
+def extract_local_sketch(lmap_or_twomap, pos, yaw, level, partition_mask=None, exploring_mode=True, now_s=0.,
+                         *, survey=None, boundary=None):
+    """Heading up, left to the left. Pool each pixel's four subcells so thin edges survive."""
+    m = lmap_or_twomap
+    two = isinstance(m, TwoLevelMap)
+    grid = m.grid if two else m
+    if survey is None:
+        survey = m.survey(now_s=now_s) if two else grid.cost(now_s=now_s)
+    cost, h, near = survey[:3]
+    if boundary is None:
+        unknown = survey[3] if two else ~near
+        boundary = _boundary(grid, cost, near, unknown, now_s)
+    dev, B = pos.device, len(pos)
+    level = torch.as_tensor(level, device=dev).long().expand(B)
+    k = (m.index(level) if two else torch.arange(B, device=dev))[:, None, None]
+    a = (SKETCH_N - 0.5 - torch.arange(2 * SKETCH_N, device=dev)) * SKETCH_RES / 2
+    forward, left = torch.meshgrid(a, a, indexing="ij")
+    c, s = yaw.cos()[:, None, None], yaw.sin()[:, None, None]
+    x = ((pos[:, 0, None, None] + c * forward - s * left) / RES).floor().long()
+    y = ((pos[:, 1, None, None] + s * forward + c * left) / RES).floor().long()
+    inside = (x >= 0) & (y >= 0) & (x < grid.n) & (y < grid.n)
+    x, y = x.clamp(0, grid.n - 1), y.clamp(0, grid.n - 1)
+    now = torch.as_tensor(now_s, device=dev).reshape(-1, 1, 1)
+    def channels(rows):
+        idx = rows, y, x
+        friction = grid.friction[idx]
+        safe = torch.where(grid.been[idx] & (friction < 0.3), 1., 0.55 * (near[idx] & (cost[idx] < 40)))
+        hazard = torch.maximum((near[idx] & (cost[idx] >= 60)).float(), friction)
+        hazard = torch.maximum(hazard, torch.maximum(grid.bad[idx], grid.taboo[idx] * (grid.taboo_until[idx] > now)))
+        active = boundary[idx]
+        chosen = active if partition_mask is None else active & partition_mask.reshape_as(cost)[idx].bool()
+        return torch.stack([safe, hazard, active, chosen], 1)
+    channels_here = channels(k)
+    if two:
+        other = k + 1 - 2 * level[:, None, None]
+        # Only join floors of compatible height. At a ramp seam a cell can
+        # be missing on this level, so also check neighbouring heights.
+        other_h = h[other, y, x]
+        linked = (h[k, y, x] - other_h).abs() < LINK
+        for dy, dx in ((1, 0), (-1, 0), (0, -1), (0, 1)):
+            linked |= (h[k, (y + dy).clamp(0, grid.n - 1), (x + dx).clamp(0, grid.n - 1)] - other_h).abs() < LINK
+        channels_here = torch.maximum(channels_here, channels(other) * linked[:, None])
+    pixels = F.max_pool2d(channels_here * inside[:, None], 2)
+    safe, hazard, active, chosen = pixels.unbind(1)
+    front = torch.where(chosen.flatten(1).any(1)[:, None, None], chosen, active)
+    explore = torch.as_tensor(exploring_mode, device=dev).reshape(-1, 1, 1)
+    return torch.stack((safe, hazard, front * explore), 1).float().clamp(0, 1)

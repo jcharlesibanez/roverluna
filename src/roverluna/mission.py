@@ -9,18 +9,18 @@ import torch
 from scipy.ndimage import gaussian_filter, map_coordinates
 
 from .bodies import resolve_body
-from .coordinator import assignments
-from .coverage import Coverage, Delivery
+from .coordinator import CaveCoordinator, assignments, elect_leaders
+from .coverage import MissionObserver
 from .design import Design
 from .directives import DirectiveController, MissionDirectives, PolicyKnobs
-from .mapping import RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, lookahead, pursue, travel_cost
+from .mapping import BIG, RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, extract_local_sketch, pursue, travel_cost
 from .network import network
 from .observations import FieldNotes
 from .physics import Sim, quat_rotate, yaw_of
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield, must_return
-from .sensors import MAX_V, MAX_W, Onboard, features, goal_vector
+from .sensors import MAX_V, MAX_W, Onboard, features, frontier_features, goal_vector
 from .sites import mission_world  # noqa: F401
 from .terrain import World
 
@@ -61,23 +61,26 @@ class Mission:
     """Runs `nenv` copies of a mission at once, one per world, each with its own rover and roverlings."""
 
     def __init__(self, worlds, starts, policy, n_roverlings=4, coordinate=True, sun=None, soc=1.0, seed=0, record=False, drive_out=3.0, depth_w=None,
-                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None, body=None):
+                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None, body=None, observe=True):
         self.design = design or Design(strategy="shared" if coordinate else "independent")
         self.body = resolve_body(body if body is not None else getattr(worlds[0], "body_id", "moon"))
-        self.explorer = explorer or ExplorerConfig()
+        self.explorer = explorer or ExplorerConfig.published()
         self.deadline_s = deadline_s
         coordinate = self.design.strategy != "independent"
         n_roverlings = self.design.roverlings or n_roverlings
+        if not 1 <= n_roverlings <= 4:
+            raise ValueError("One mothership carries 1 to 4 roverlings")
         self.K, self.M, self.coordinate, self.policy = n_roverlings, len(worlds), coordinate, policy
         has_cave = worlds[0].centerline is not None
         if directives is not None:
             self.directives = directives
             self.cave_only = (directives.knobs.scope == "cave_only") and has_cave
         else:
-            self.cave_only = ("deep-cave" in worlds[0].name if cave_only is None else bool(cave_only)) and has_cave
+            self.cave_only = (True if cave_only is None else bool(cave_only)) and has_cave
             self.directives = MissionDirectives(knobs=PolicyKnobs(scope="cave_only" if self.cave_only else "all"))
         if self.policy is not None and hasattr(self.policy, "reset_state"):
             self.policy.reset_state()
+        self.policy_state = None
         self.world = worlds[0]
         self.sim = Sim(build_scene(True, n_roverlings, scout=self.design.scout(), gravity=self.body.gravity_m_s2), worlds, self.M, seed=seed, body=self.body)
         dev = self.dev = self.sim.tdev
@@ -114,18 +117,46 @@ class Mission:
         self.land = torch.tensor(np.stack([orbital_map(w, self.map.n) for w in worlds]), device=dev)
         # Caves come first, unless told otherwise.
         self.depth_w = (self.explorer.depth_w if worlds[0].centerline is not None else 0.0) if depth_w is None else depth_w
-        self.coverage = Coverage(worlds, starts, self.map.n, dev)
+        self.observer = MissionObserver(worlds, starts, self.map.n, dev) if observe else None
+        self.received = TwoLevelMap(self.M, worlds[0].size, dev)
         # The team is told where the way into the cave runs, as it would be from orbital photos. Nothing else about the map.
         doors = [way_in(w) for w in worlds]
         self.hint = torch.tensor(np.array(doors, np.float32), device=dev).repeat_interleave(n_roverlings, 0)
         self.target_level = torch.zeros(B, dtype=torch.long, device=dev)
+        self.ingress = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.ramp_score = None
+        if has_cave:
+            axis = (torch.arange(self.map.n, device=dev) + 0.5) * RES
+            dx = axis[None, None, :] - self.hint[:, 0, 0, None, None]
+            dy = axis[None, :, None] - self.hint[:, 0, 1, None, None]
+            ramp = self.hint[:, -1] - self.hint[:, 0]
+            direction = ramp / ramp.norm(dim=1, keepdim=True).clamp(min=0.1)
+            ux, uy = direction[:, 0, None, None], direction[:, 1, None, None]
+            along, across = dx * ux + dy * uy, (dy * ux - dx * uy).abs()
+            self.ramp_score = along - 1.8 * across
         self.finished = torch.zeros(B, dtype=torch.bool, device=dev)
         self.recall = False
         self.V = self.h = self.cost = self.explored = None
         self.t = 0
         self.notes = FieldNotes()
         self.record = Record() if record else None
-        self.delivery = Delivery(self.coverage)
+        self.coordinator = CaveCoordinator(B)
+        self.aims = self.coordinator.aims
+        self.leader_of = torch.full((B,), -1, device=dev, dtype=torch.long)
+        self.is_leader, self.done_exploring, self.backtracking_rally, self.mode_exploring = (z(dtype=torch.bool) for _ in range(4))
+        self.at_base_level, self.at_berth, self.driving, self.probing = (z(dtype=torch.bool) for _ in range(4))
+        self.rally_xy, self.rally_level = z(2), z(dtype=torch.long)
+        self.known_floor_cells, self.no_expand_s, self.exploring_active_s, self.stagnant_s = z(), z(), z(), z()
+        self.unuploaded_m2, self.block_s, self.caution_norm = z(), z(), z()
+        self.portals = self.partition_mask = None
+        self.open_frontiers = 0
+        self.last_decision = -1
+        self.decision_due = False
+        self.last_lost = z(dtype=torch.bool)
+        self.prev_recall = False
+        angles = self.starts[:, 2:3] + torch.pi * torch.tensor([0.65, -0.65, 0.85, -0.85], device=dev)[:self.K]
+        self.berths = (self.park[:, None] + 2.0 * torch.stack((angles.cos(), angles.sin()), 2)).flatten(0, 1)
+        self.parking = self.berths.clone()
         self.with_rover, self.disabled, self.refuel, self.relay, self.courier, self.deadline_return = (
             z(dtype=torch.bool) for _ in range(6))
         self.outage, self.radio_loss = z(), z()
@@ -155,7 +186,9 @@ class Mission:
         """Hot-swap mission directives (zones, pins/roles, triggers, knobs) live mid-mission."""
         self.directives = directives
         self.directive_ctrl.apply(directives)
+        self.ingress.zero_()
         self._apply_directive_knobs()
+        self.decision_due = True
 
     @property
     def focus_mask(self):
@@ -165,7 +198,32 @@ class Mission:
     def focus_mask(self, value):
         self.directive_ctrl.focus_mask = value
 
+    def _focus(self):
+        """Where frontiers count now. In a cave-only mission the ground around the ramp stops counting for scouts that know
+        the mouth of the cave, or they would drive around the rim of the pit instead of going in."""
+        focus = self.focus_mask
+        if focus is None or not self.cave_only or self.directives.zones or self.directive_ctrl.dynamic_zones:
+            return focus
+        c = self.map.cell(self.hint[:, -1])
+        seen = torch.stack([self.map.known[b, :, max(y - 2, 0) : y + 3, max(x - 2, 0) : x + 3].any() for b, (x, y) in enumerate(c.tolist())])
+        self.ingress = ~seen
+        focus = focus.clone()
+        focus[seen, 0] = 0.0
+        return focus
+
     # -- radio -----------------------------------------------------------------
+
+    @property
+    def coverage(self):
+        return self.observer.coverage
+
+    @property
+    def delivery(self):
+        return self.observer.delivery
+
+    @property
+    def final_return(self):
+        return self.done_exploring | self.deadline_return | self.recall
 
     @property
     def lost(self):
@@ -176,18 +234,29 @@ class Mission:
         link, groups, connected = network([self], self.radio_rock) if route is None else route
         self.links = link
         self.with_rover = connected[:, 1:].flatten()
-        self.delivery.collect(self.map, self.with_rover)
+        self.received.receive(self.map, self.with_rover)
+        if self.observer is not None:
+            self.delivery.collect(self.map, self.with_rover)
+        self.unuploaded_m2[self.with_rover] = 0
         self.radio_tick = self.t
         n = self.K + 1 if route is None else link.size(-1)
         if not self.coordinate:
             self.groups = torch.arange(self.M * self.K, device=self.dev)
+            self._send_notes()
             return
         self.groups = (torch.arange(self.M, device=self.dev)[:, None] * n + groups[:, 1:]).reshape(-1)
+        self._send_notes()
         g = self.groups.tolist()
-        for a in range(len(g)):
-            for b in range(a + 1, min(len(g), (a // self.K + 1) * self.K)):
-                if g[a] == g[b]:
-                    self.map.merge(a, b)
+        # Gather then broadcast. Pairwise swaps alone leave the first
+        # participant missing updates from the last in groups larger than two.
+        for group in set(g):
+            members = [i for i, value in enumerate(g) if value == group]
+            for b in members[1:] + members[1:-1]:
+                self.map.merge(members[0], b)
+
+    def _send_notes(self):
+        if self.notes.events:
+            self.notes.exchange(self.t * self.sim.control_dt, self.groups.tolist(), self.with_rover.tolist())
 
     # -- decisions, every 2 s ----------------------------------------------------
 
@@ -201,39 +270,50 @@ class Mission:
         knobs = self.directives.knobs
         ko_mask = self.directive_ctrl.keepout_mask
         ko_any = ko_mask if ko_mask.any() else None
+        decision_dt = (self.t - self.last_decision) * self.sim.control_dt if self.last_decision >= 0 else 0.
+        self.last_decision = self.t
+        self.prev_recall = self.recall
+        self.last_lost = self.lost.clone()
+        self.decision_due = False
 
         ex = self.explorer
         sun_bias = (ex.sun_w * (frame.soc < knobs.prefer_sun_below_soc).float()).repeat_interleave(2)
-        cost, h, near, unknown = self.map.survey(slip_w=ex.slip_w, sun_w=sun_bias, keepout_mask=ko_any)
+        survey = self.map.survey(slip_w=ex.slip_w, sun_w=sun_bias, keepout_mask=ko_any, now_s=now_s)
+        cost, h, near, _ = survey
         # True Dijkstra mapped path distance back to the mothership (handles winding single-opening caves).
         d_grid = self.map.path_distance_to(cost, h, near, base, goal_level=0, radius_m=CHARGE_RADIUS - 0.7)
         sc_cell = self.map.cell(pos)
         sc_lv = self.map.level(frame.position)
         d_path = d_grid[self.map.index(sc_lv), sc_cell[:, 1], sc_cell[:, 0]]
         fallback = d_home * torch.where(sc_lv == 1, 1.8, 1.3)
-        self.home_dist_m = torch.maximum(d_home, torch.where(d_path < 5000.0, d_path, fallback))
+        self.home_dist_m = torch.maximum(d_home, torch.where(d_path < BIG * RES, d_path, fallback))
 
         cap = float(self.sim.scene.specs[1].battery_wh)
         cold = self.power.cold_factor[:, 1:].flatten()
         low = must_return(frame.soc, self.home_dist_m, cap, speed=min(self.design.max_speed, knobs.return_speed),
                           drive_w=self.load_ema, reserve=knobs.reserve_soc, cold=cold, route_factor=1.18)
         self.refuel = low | (self.refuel & (frame.soc <= 0.85))
-        self.homing, sectors = assignments(self, pos, base, self.refuel)
-        # A scout beneath the carrier in a tube cannot dock through the roof, and full scouts do not draw charge.
-        self.at_base_level = (frame.position[:, 2] - base_xyz[:, 2]).abs() < 1.5
-        need_charge = self.power.soc[:, 1:].flatten() < 0.995
-        self.charging = self.homing & (d_home < CHARGE_RADIUS) & self.at_base_level & need_charge
+        self.done_exploring |= (frame.soc <= 0.03) & ~self.lost
+        self.homing, sectors = assignments(self, pos, base, self.refuel | self.finished)
+        self.leader_of = elect_leaders(self)
+        self.is_leader = self.leader_of == torch.arange(1, self.K + 1, device=self.dev).repeat(self.M)
+        # A returning scout that reaches its junction is available for
+        # reassignment immediately after this radio exchange.
+        reunion = self.backtracking_rally & ((pos - self.rally_xy).norm(dim=1) < 0.9) & (sc_lv == self.rally_level)
+        for b in reunion.nonzero().flatten().tolist():
+            self.aims[b].anchor_xy, self.aims[b].siblings = None, ()
+        self.backtracking_rally &= ~reunion
 
         # Evaluate explicit directive objectives (inspect pins, transects, relay anchors) for available scouts.
         obj_override, obj_xy, obj_lv, obj_hold, obj_relay = self.directive_ctrl.step_objectives(
-            pos, sc_lv, ~(self.lost | self.homing | self.relay), dt=10 * self.sim.control_dt,
+            pos, sc_lv, ~(self.lost | self.homing | self.relay), dt=decision_dt,
         )
         self.obj_hold = obj_hold
         self.relay = self.relay | obj_relay
 
         # A roverling that is out of action or executing an explicit pin/relay does not claim exploration frontiers.
         lost = self.lost | self.homing | self.relay
-        frontier_busy = lost | obj_override
+        frontier_busy = lost | obj_override | self.backtracking_rally
         groups = torch.where(frontier_busy, -1 - torch.arange(len(lost), device=self.dev), self.groups)
 
         # Share active branch swaths over radio and retain decayed beliefs (75 s TTL) across cave radio dropouts.
@@ -241,6 +321,7 @@ class Mission:
         B, n = self.M * self.K, self.map.n
         g_list = self.groups.tolist()
         lost_list = frontier_busy.tolist()
+        focus = self._focus()
         external_claims = torch.zeros(B, 2, n, n, dtype=torch.bool, device=self.dev)
         all_peer_claims = torch.zeros(B, 2, n, n, dtype=torch.bool, device=self.dev)
         for b in range(B):
@@ -262,27 +343,38 @@ class Mission:
                     if g_list[b] != g_list[peer]:
                         external_claims[b] |= mem[peer][0]
 
+        self.portals = self.map.portals(now_s, focus, ko_any, survey)
+        origin = torch.zeros_like(near)
+        origin[self.map.index(sc_lv), sc_cell[:, 1], sc_cell[:, 0]] = True
+        distances = travel_cost(cost, origin, heights=h)
+        self.reachable_portals = self.portals.peaks & (distances < BIG / 2)
+        self.open_frontiers = int(self.reachable_portals[:2*self.K].view(self.K, 2, n, n).any(0).sum())
+        # A single shared entrance is transit, even when opposing rim edges
+        # look like separate tunnels. Follow the known ramp until the brow
+        # is observed, then allow the leader to split the cave branches.
+        planning_groups = torch.where(self.ingress, -1, groups)
+        self.partition_mask = self.coordinator.partition(self, frame.position, planning_groups, survey, self.portals, distances, now_s)
+        if self.ingress.any():
+            reachable = self.reachable_portals.view(B, 2, n, n)
+            score = self.ramp_score[:, None].expand_as(reachable).masked_fill(~reachable, -BIG)
+            best = score.flatten(1).amax(1)
+            self.partition_mask[self.ingress] = (score >= best[:, None, None, None] - 1.2)[self.ingress]
         target, level, found, swaths = self.map.choose(
             frame.position, groups, self.depth_w, self.hint, spread=ex.spread, gain_w=ex.gain_w,
             spread_w=ex.spread_w, sectors=sectors, slip_w=ex.slip_w, sun_w=ex.sun_w,
             sector_w=ex.sector_w, soc=frame.soc, external_claims=external_claims, return_swaths=True,
-            focus_mask=self.focus_mask, keepout_mask=ko_any, sun_soc_threshold=knobs.prefer_sun_below_soc,
+            focus_mask=focus, keepout_mask=ko_any, sun_soc_threshold=knobs.prefer_sun_below_soc,
+            now_s=now_s, survey=survey, portals=self.portals, partition_mask=self.partition_mask, distances=distances,
         )
         # Keep a target until it is explored, claimed by a teammate, or reached, so roverlings do not dither.
         cell = self.map.cell(self.target)
-        unclaimed = (unknown.view(B, 2, n, n) & ~all_peer_claims)
-        if self.focus_mask is not None:
-            unclaimed = unclaimed & (self.focus_mask > 0)
-        unclaimed = unclaimed.view(2 * B, n, n)
-        near_unknown = torch.nn.functional.max_pool2d(unclaimed[:, None].float(), 5, 1, 2)[:, 0]
         at = self.map.index(self.target_level)
-        still = near_unknown[at, cell[:, 1], cell[:, 0]] > 0
+        valid = (self.portals.boundary & self.partition_mask.view_as(near) & ~all_peer_claims.view_as(near))
+        still = valid[at, cell[:, 1], cell[:, 0]]
         d = (pos - self.target).norm(dim=1)
-        hopeless = self.idle_t > 16.0
-        for b in torch.nonzero(hopeless & self.has_target & ~obj_override)[:, 0].tolist():
-            y, x = int(cell[b, 1]), int(cell[b, 0])
-            self.map.grid.bad[at[b], max(y - 4, 0) : y + 5, max(x - 4, 0) : x + 5] = 1.0
-        keep = self.has_target & still & (d > 1.0) & ~hopeless & found & ~obj_override
+        keep = self.has_target & still & (d > 1.0) & (self.idle_t < 12) & found & ~obj_override
+        self.coordinator.regroup(self, pos, sc_lv, ~(lost | obj_override), found)
+        self.backtracking_rally &= ~(self.homing | self.lost | obj_override)
         self.target = torch.where(obj_override[:, None], obj_xy, torch.where(keep[:, None], self.target, target))
         self.target_level = torch.where(obj_override, obj_lv, torch.where(keep, self.target_level, level))
         self.has_target = (keep | found | obj_override) & ~lost
@@ -291,17 +383,91 @@ class Mission:
         fresh = ~keep
         self.idle_t = torch.where(fresh, 0.0, self.idle_t)
         self.best = torch.where(fresh, 1e9, self.best)
-        done = ~self.has_target & ~lost & (self.explore_t.repeat_interleave(self.K) > self.launch_t + 10)
-        self.finished = done
-        goal = torch.where((self.homing | done)[:, None], base, self.target)
-        cell = self.map.cell(goal)
-        yy, xx = torch.meshgrid(torch.arange(n, device=self.dev), torch.arange(n, device=self.dev), indexing="ij")
-        ring = torch.where((self.homing | done), CHARGE_RADIUS - 0.7, 0.4)[:, None, None]
-        disc = torch.hypot((xx - cell[:, 0, None, None]) * RES, (yy - cell[:, 1, None, None]) * RES) < ring
+        self.target = torch.where(self.backtracking_rally[:, None], self.rally_xy, self.target)
+        self.target_level = torch.where(self.backtracking_rally, self.rally_level, self.target_level)
+        self.has_target |= self.backtracking_rally
+        launched = self.explore_t.repeat_interleave(self.K) > self.launch_t + 10
+        self.done_exploring |= ~self.has_target & ~lost & launched & ~frontier_busy
+        self.homing |= self.done_exploring
+        self.frontier_target = self.has_target & ~(obj_override | self.backtracking_rally)
+        # Project the nominal berth onto mapped, drivable surface near the carrier.
+        axis = (torch.arange(n, device=self.dev) + 0.5) * RES
+        def radius(xy):
+            return torch.hypot(axis[None, None] - xy[:, 0, None, None], axis[None, :, None] - xy[:, 1, None, None])
+        if self.homing.any():
+            r = radius(base)
+            valid = near[::2] & (cost[::2] < 40) & (distances[::2] < BIG / 2)
+            valid &= (r < CHARGE_RADIUS - 0.5) & (r > 1.5)
+            score, k = radius(self.berths).masked_fill(~valid, BIG).flatten(1).min(1)
+            self.parking = torch.where((score < BIG)[:, None], torch.stack((axis[k % n], axis[k // n]), 1), self.berths)
+        self.goal = torch.where(self.homing[:, None], self.parking, self.target)
+        ring = torch.where(self.homing, 0.55, 0.4)[:, None, None]
         seeds = torch.zeros_like(near)
-        seeds[self.map.index(torch.where(self.homing | done, 0, self.target_level))] = disc
-        self.V, self.h, self.cost = travel_cost(self.map.optimistic(cost, near), seeds, None, h), h, cost
-        self.goal = goal
+        seeds[self.map.index(torch.where(self.homing, 0, self.target_level))] = radius(self.goal) < ring
+        # Home and rendezvous routes follow observed ground. Only explicit
+        # waypoints in unsurveyed territory may use optimistic transit.
+        routes = torch.where(obj_override.repeat_interleave(2)[:, None, None], self.map.optimistic(cost, near), cost)
+        self.V, self.h, self.cost = travel_cost(routes, seeds & (routes < BIG), heights=h), h, cost
+
+    def _dock(self, frame):
+        base = self.sim.pose()[0][:, 0].repeat_interleave(self.K, 0)
+        self.at_base_level = (frame.position[:, 2] - base[:, 2]).abs() < 1.5
+        distance = (frame.position[:, :2] - base[:, :2]).norm(dim=1)
+        surface = self.at_base_level & (self.map.level(frame.position) == 0)
+        self.at_berth = surface & (distance < CHARGE_RADIUS - 0.3)
+        # Wheel commands can be zero while a neighbouring arrival nudges
+        # a parked scout out of range. Require a new berth and sync in that case.
+        displaced = self.finished & ~self.at_berth & ~self.lost
+        self.done_exploring |= displaced
+        self.finished &= self.at_berth & ~self.lost
+        arrived = self.final_return & self.at_berth & ~self.lost & ~self.finished
+        if arrived.any():
+            if self.radio_tick != self.t:
+                self._radio()
+            self.finished |= arrived & self.with_rover
+        self.driving &= ~self.finished
+        self.charging = self.homing & surface & (distance < CHARGE_RADIUS) & (frame.soc < 0.995)
+
+    def _explore(self, f, on, away, dt):
+        now = self.t * dt
+        level = self.map.level(f.position)
+        xy = f.position[:, :2]
+        # Count observed passable floor, never a fraction of a true world.
+        survey = self.map.survey(now_s=now)
+        count = (survey[2] & (survey[0] < 40)).view(len(on), -1).sum(1)
+        expanded = (count - self.known_floor_cells) >= 2
+        self.unuploaded_m2 += (count - self.known_floor_cells).clamp(min=0) * RES**2 * expanded * ~self.with_rover
+        self.known_floor_cells = torch.where(expanded, count, self.known_floor_cells)
+        self.no_expand_s = torch.where(self.mode_exploring & ~expanded, self.no_expand_s + dt, 0.)
+        self.exploring_active_s += self.mode_exploring * dt
+        self.stagnant_s += self.mode_exploring * (self.no_expand_s > 4) * dt
+        stalled = self.mode_exploring & (self.no_expand_s >= 12)
+        if stalled.any():
+            idx = stalled.nonzero().flatten()
+            self.map.mark_taboo(idx, self.target_level[idx], self.target[idx], now)
+            self.no_expand_s[idx] = 0
+        near = (xy - self.target).norm(dim=1) < 0.9
+        arrived = away & self.has_target & near & (self.target_level == level) & ~self.obj_hold
+        event = self.decision_due or self.prev_recall != self.recall or (stalled | arrived).any()
+        route = None
+        if self.radio_tick != self.t and self.coordinate:
+            route = network([self], self.radio_rock)
+            event = event or not torch.equal(route[0], self.links)
+        if self.t % 10 == 0 or self.V is None or event or not torch.equal(self.lost, self.last_lost):
+            if self.radio_tick != self.t:
+                self._radio(route)
+            self._decide(f)
+        self._dock(f)
+        self.mode_exploring = away & self.frontier_target & ~(self.homing | self.finished | self.relay | self.obj_hold)
+        self.no_expand_s[~self.mode_exploring] = 0
+        scale, self.probing, _ = self.map.portal_caution(xy, level, self.goal, self.target_level, now,
+                                                         self.portals, self.mode_exploring)
+        self.caution_norm = (1 - scale) * 2
+        path = self.map.descend(self.V, self.h, f.position, 10)
+        self.way = adaptive_lookahead(path, self.cost[self.map.index(level)], self.explorer.lookahead_min,
+                                      self.explorer.lookahead_max, self.probing)
+        self.driving = away & ~self.relay & ~self.obj_hold & ~self.finished & ~(self.homing & self.at_berth) & (f.soc > 0.01)
+        return scale, survey
 
     def _rover_cmd(self, pose, yaw):
         """Drive to the parking spot, then stay put with the wheels locked."""
@@ -351,41 +517,62 @@ class Mission:
         if exploring.any():
             if self.M == 1 and self.t % round(1 / dt) == 0:
                 self.notes.observe(self, f, away & ~(self.finished | self.charging | self.relay))
-            self.map.update(f, self.onboard.dirs, self.onboard.mount[1], on)
-            if self.t % 10 == 0 or self.V is None:
-                if self.radio_tick != self.t:
-                    self._radio()
-                self._decide(f)
+            self.map.update(f, self.onboard.dirs, self.onboard.mount[1], on & ~self.finished)
+            scale, survey = self._explore(f, on, away, dt)
             offline = on & ~self.with_rover
             self.radio_loss += offline * dt
             self.outage = torch.where(offline, self.outage + dt, 0.0)
             start = self.map.cell(f.position[:, :2])
-            path = self.map.descend(self.V, self.h, f.position, 10)
-            cur_cost = self.cost[self.map.index(self.map.level(f.position))] if self.cost is not None else None
-            self.way = adaptive_lookahead(path, cur_cost, self.explorer.lookahead_min, self.explorer.lookahead_max)
             self.idle_t += dt * away * ~(self.homing | self.relay)
             prog = self.V[self.map.index(self.map.level(f.position)), start[:, 1], start[:, 0]]
             better = prog < self.best - 1.0
             self.best, self.idle_t = torch.where(better, prog, self.best), torch.where(better, 0.0, self.idle_t)
-            x = features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1])
+            if getattr(self.policy, "frontier", False):
+                sketch = extract_local_sketch(self.map, f.position, f.yaw, self.map.level(f.position),
+                                              self.partition_mask, self.mode_exploring, self.t * dt,
+                                              survey=survey, boundary=self.portals.boundary)
+                x = frontier_features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1],
+                                      sketch, self.mode_exploring, self.caution_norm)
+            elif self.policy is not None:
+                x = features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1])
             if self.policy is None:
                 c = pursue(goal_vector(f, self.way), self.design.max_speed * self.speed_scale)
             else:
-                if hasattr(self.policy, "reset_state") and self.lost.any():
-                    self.policy.reset_state(self.lost)
-                c = self.policy(torch.nan_to_num(x).clamp(-5, 5)) * torch.tensor([MAX_V * self.speed_scale, MAX_W], device=self.dev)
+                if getattr(self.policy, "recurrent", False):
+                    # Keep recurrent memory local even when a study shares the weights.
+                    if self.policy_state is None:
+                        self.policy_state = self.policy.init_state(len(x), self.dev)
+                    action, self.policy_state = self.policy.step(x, self.policy_state)
+                    self.policy_state[~away | self.finished] = 0
+                else:
+                    action = self.policy(torch.nan_to_num(x).clamp(-5, 5))
+                c = action * torch.tensor([MAX_V * self.speed_scale, MAX_W], device=self.dev)
+            vmax = self.design.max_speed * scale * self.speed_scale
+            c[:, 0] = c[:, 0].clamp(-vmax, vmax)
             self.last_action = c / torch.tensor([MAX_V, MAX_W], device=self.dev)
             c, touched = self.shield(c, f)
-            self.sweeps += touched & away
-            at_goal = (self.homing | self.finished) & self.at_base_level & ((f.position[:, :2] - self.goal).norm(dim=1) < CHARGE_RADIUS - 0.4)
-            driving = away & ~self.relay & ~self.obj_hold & ~at_goal & (f.soc > 0.01)
+            self.sweeps += touched & self.driving
+            driving = self.driving
+            # The queued scouts' wheels are stopped. Do not let a speed
+            # ramp build up in the shield while the motor command is held.
+            self.shield.reset(~driving)
+            self.last_action[~driving] = 0
+            close = (f.position[:, :2] - self.target).norm(dim=1) <= 1.2
+            self.block_s = torch.where(self.mode_exploring & close & self.shield.blocked, self.block_s + dt, 0.)
             # Detect when a driving scout (including while homing up a cave ramp) is pinned against an obstacle;
             # mark the cell ahead as bad so Dijkstra routes around the boulder instead of pushing into it indefinitely.
             moved_pin = (f.position[:, :2] - self.pin_anchor).norm(dim=1) > 0.35
             self.pin_anchor = torch.where(moved_pin[:, None] | ~driving[:, None], f.position[:, :2], self.pin_anchor)
             self.pin_t = torch.where(moved_pin | ~driving, 0.0, self.pin_t + dt)
-            pinned = (self.pin_t > 6.0) & driving
+            pinned = (self.pin_t > 5.0) & driving
+            reject = (pinned | (self.block_s >= 0.6)) & self.mode_exploring
+            if reject.any():
+                idx = reject.nonzero().flatten()
+                self.map.mark_taboo(idx, self.target_level[idx], self.target[idx], self.t * dt, hard=self.block_s[idx] >= 0.6)
+                self.no_expand_s[idx], self.block_s[idx] = 0, 0
+                self.decision_due = True
             if pinned.any():
+                self.decision_due = True
                 lv_p = self.map.index(self.map.level(f.position))
                 for b in torch.nonzero(pinned)[:, 0].tolist():
                     dvec = self.way[b] - f.position[b, :2]
@@ -406,7 +593,7 @@ class Mission:
             scout_slip = s.wheel_state[:, w_offset:, 1].abs().view(M, K, -1).mean(-1).flatten()
             fric = torch.maximum((scout_slip - 0.35).clamp(0.0, 1.0), 0.7 * touched.float())
             lit_now = (f.light > self.lit_threshold).float()
-            self.map.mark_experience(f.position, away & ~self.charging, fric, lit_now)
+            self.map.mark_experience(f.position, self.driving, fric, lit_now)
         scout_soc = self.power.soc[:, 1:]
         scout_temp = self.power.temp[:, 1:]
         self.charging &= ~self.lost & ~self.power.dead[:, 0].repeat_interleave(K) & (scout_soc.flatten() < 0.995)
@@ -458,10 +645,14 @@ class Mission:
                 out.append("Tipped over")
             elif dead[s + 1]:
                 out.append("Out of power")
+            elif done:
+                out.append("Finished")
+            elif self.final_return[s]:
+                out.append("Returning")
+            elif self.backtracking_rally[s]:
+                out.append("Regrouping")
             elif charging:
                 out.append("Charging")
-            elif self.deadline_return[s] or self.recall:
-                out.append("Returning")
             elif self.courier[s]:
                 out.append("Delivering data")
             elif self.relay[s]:
@@ -470,8 +661,6 @@ class Mission:
                 out.append("Going to charge")
             elif not away[s]:
                 out.append("Ready")
-            elif done:
-                out.append("Finished")
             else:
                 out.append("In the cave" if deep else "Exploring")
         return out
@@ -482,6 +671,33 @@ class Mission:
         x, y = i[:, 0], i[:, 1]
         return ((w.hole[y, x] < 0.5) & (p[:, 2] < w.C[y, x]) & (w.C[y, x] - w.F[y, x] > 0.5)).tolist()
 
+    def frontier_telemetry(self):
+        points = set()
+        for i, aim in enumerate(self.aims[:self.K]):
+            if self.backtracking_rally[i]:
+                points.add((*self.rally_xy[i].tolist(), int(self.rally_level[i])))
+            elif aim.rally_stack and not self.homing[i]:
+                points.add(aim.rally_stack[-1])
+        return dict(leaders=self.leader_of[:self.K].tolist(), open_frontiers=self.open_frontiers,
+                    rallies=sorted(points))
+
+    def frontier_overlay(self):
+        """Owner in low bits, active edge in bit 6 and rejected openings in bit 7."""
+        seen = self.seen_by()
+        if self.portals is None:
+            return seen
+        limit = 2 * self.K
+        active = self.map.grid.active_taboo(self.t * self.sim.control_dt)[:limit] > 0.2
+        edge = self.portals.boundary[:limit] & ~active
+        def flatten(layer):
+            surface, cave = layer.view(self.K, 2, self.map.n, self.map.n).any(0)
+            if self.observer is not None:
+                surface = surface & ~self.coverage.cave[0]
+            return (surface | cave).cpu().numpy()
+        seen[flatten(edge)] |= 64
+        seen[flatten(active)] |= 128
+        return seen
+
     def snapshot(self):
         """Everything a viewer needs about the first mission, as plain numbers."""
         if self.t % 5 == 1 or self.explored is None:
@@ -490,7 +706,7 @@ class Mission:
         n = lambda v: v[0].cpu().numpy().copy()
         return dict(qpos=n(self.sim.qpos), t=self.t * self.sim.control_dt, phase=int(self.phase[0]), pos=n(p), yaw=n(yaw_of(q)), soc=n(self.power.soc),
                     solar=n(self.power.solar_w), light=n(self.power.light), links=n(self.links), area=float(self.team_area()[0]),
-                    explored=self.explored, status=self._status(), observations=self.notes.recent(self.t * self.sim.control_dt),
+                    **self.frontier_telemetry(), explored=self.explored, status=self._status(), observations=self.notes.recent(self.t * self.sim.control_dt),
                     body=self.body.name, body_id=self.body.id)
 
     def seen_by(self):
@@ -502,18 +718,14 @@ class Mission:
         r = self.record
         r.rows.append(self.snapshot())
         if (self.t - 1) % 10 == 0:
-            r.maps.append(self.seen_by())
+            r.maps.append(self.frontier_overlay())
 
     def summary(self):
         K = self.K
-        share = lambda v: [None if x != x else round(100 * float(x), 1) for x in v]
-        every, _, cave = self.coverage(self.map)
-        delivery = Delivery.scores([self.delivery])
+        metrics = self.observer.summary(self) if self.observer else {}
         return dict(body=self.body.summary(), observations=self.notes.events, directives=self.directive_ctrl.status(),
-                    recovered_percent=share(delivery["recovered_pct"] / 100),
-                    recovered_cave_percent=share(delivery["recovered_cave_pct"] / 100),
-                    verified_percent=share(delivery["verified_pct"] / 100),
-                    explored_percent=share(every), cave_percent=share(cave), area_m2=[round(float(a), 1) for a in self.team_area()], tipped=int(self.tipped.sum()),
+                    finished=int(self.finished.sum()), at_surface_berth=int((self.at_berth & ~self.lost).sum()),
+                    **metrics, area_m2=[round(float(a), 1) for a in self.team_area()], tipped=int(self.tipped.sum()),
                     dead=int(self.power.dead[:, 1:].sum()), roverlings=self.M * K,
                     out_of_contact_s=round(float(self.radio_loss.mean()), 1), shield_share=round(float(self.sweeps.mean()) / max(self.t, 1), 3))
 

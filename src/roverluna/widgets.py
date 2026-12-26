@@ -177,13 +177,21 @@ class MapView(Raster):
             for layer in (0, 1)[: 1 + self.see_through]:
                 y, x = np.nonzero(trail[layer])
                 img[n - 1 - px(y), px(x)] = 0.25 * 255 + 0.75 * colors[trail[layer][y, x]]
+            for team in self.live["teams"]:
+                if "overlay" in team:
+                    for bit, color in ((64, (90, 245, 255)), (128, (255, 75, 75))):
+                        y, x = np.nonzero(team["overlay"] & bit)
+                        img[n - 1 - px(y), px(x)] = color
         self.pixels = np.clip(img, 0, 255).astype(np.uint8)
         for i, r in enumerate(self.rovers):
             color, team = hexed(r.color), self.live["teams"][i] if self.live else None
             if team and team["out"]:
+                for x, y, _ in team.get("rallies", ()):
+                    self._mark(x, y, "◆", Style(color="#ffd564", bold=True), keep=True)
                 for s, (x, y) in enumerate(team["pos"][1:]):
                     lost = team["status"][s + 1] in ("Tipped over", "Out of power")
-                    self._mark(x, y, "✕" if lost else "●", Style(color="#ff5040" if lost else "#ffffff", bold=True), keep=True)
+                    leader = team.get("leaders") and team["leaders"][s] == s + 1
+                    self._mark(x, y, "✕" if lost else ("★" if leader else "●"), Style(color="#ff5040" if lost else "#ffffff", bold=True), keep=True)
             x, y = team["pos"][0] if team else (r.x, r.y)
             picked = self.selected == i
             self._mark(x, y, f"[{i + 1}]" if picked else f" {i + 1} ", Style(color="#101014", bgcolor=color, bold=True))

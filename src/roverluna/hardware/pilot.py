@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ..mapping import BIG, RES, LidarMap, Navigator, choose_frontiers, extract_local_sketch
 from ..robots import ROVERLING
 from ..safety import SafetyShield
-from ..sensors import MAX_V, MAX_W, N_FEATURES, beam_dirs, features
+from ..sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, beam_dirs, features, frontier_features
 
 
 class _RecurrentONNX(torch.nn.Module):
@@ -28,7 +29,7 @@ def export_onnx(policy, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     from ..env import N_EXPLORE
 
-    n = N_FEATURES + (N_EXPLORE if policy.explore else 0)
+    n = N_FRONTIER_FEATURES if getattr(policy, "frontier", False) else N_FEATURES + (N_EXPLORE if policy.explore else 0)
     policy = policy.to("cpu").eval()
     if getattr(policy, "recurrent", False):
         wrapper = _RecurrentONNX(policy).eval()
@@ -62,6 +63,12 @@ class Pilot:
         self.last = torch.zeros(1, 2)
         self.cmd = np.zeros(2)
         self.missed = 0
+        self.frontier = int(self.net.get_inputs()[0].shape[-1]) == N_FRONTIER_FEATURES
+        self.map = LidarMap(1, 64., "cpu") if self.frontier else None
+        self.offset = torch.zeros(2)
+        self.time = 0.
+        self.target = None
+        self.ticks = 0
         state_in = next((i for i in self.net.get_inputs() if i.name == "state"), None)
         self.state_shape = tuple(int(d) if isinstance(d, int) else 1 for d in state_in.shape) if state_in is not None else None
         self.state = np.zeros(self.state_shape, dtype=np.float32) if self.state_shape is not None else None
@@ -69,6 +76,38 @@ class Pilot:
     def reset_state(self):
         if self.state_shape is not None:
             self.state = np.zeros(self.state_shape, dtype=np.float32)
+
+    def _center(self, f):
+        """Move the local grid by whole cells. Discard just the exposed strips."""
+        xy = f.position[0, :2] - self.offset
+        if ((xy < 8) | (xy > 56)).any():
+            dx, dy = ((xy - 32) / RES).round().long().tolist()
+            self.offset += torch.tensor([dx, dy]) * RES
+            g = self.map
+            for name in ("lo", "hi", "been", "mine", "bad", "friction", "lit", "taboo", "taboo_until", "taboo_strikes", "ray_void"):
+                layer = getattr(g, name).view(1, g.n, g.n)
+                fill = {"lo": BIG, "hi": -BIG}.get(name, 0)
+                layer.copy_(torch.roll(layer, (-dy, -dx), (1, 2)))
+                if dx > 0:
+                    layer[:, :, -dx:] = fill
+                if dx < 0:
+                    layer[:, :, :-dx] = fill
+                if dy > 0:
+                    layer[:, -dy:] = fill
+                if dy < 0:
+                    layer[:, :-dy] = fill
+            self.target = None
+        f.position = f.position.clone()
+        f.position[0, :2] -= self.offset
+        self.map.update(f, self.dirs, self.mount)
+        self.time += self.robot.period
+        self.ticks += 1
+
+    def explore_step(self):
+        """One autonomous mapped exploration tick, stopping at exhaustion."""
+        if not self.frontier:
+            raise ValueError("explore_step needs a frontier policy")
+        return self.tick(None)
 
     def tick(self, goal_xy):
         """One control period. Returns the distance to the goal, or None if sensors were missing."""
@@ -81,15 +120,41 @@ class Pilot:
             self.robot.stop()
             return None
         f = frame.map(lambda t: torch.as_tensor(t, dtype=torch.float32)[None])
-        goal = torch.as_tensor(goal_xy, dtype=torch.float32)[None]
-        x = torch.nan_to_num(features(f, goal, self.last, self.dirs, self.mount)).clamp(-5, 5)
+        exploring = goal_xy is None
+        scale = 1.
+        if self.frontier:
+            self._center(f)
+        if exploring:
+            if self.target is None or self.ticks % 10 == 0 or (self.target - f.position[:, :2]).norm() < 0.9:
+                self.target, found, _ = choose_frontiers(self.map, f.position[:, :2], torch.zeros(1), now_s=self.time)
+                if not found[0]:
+                    self.cmd[:] = 0
+                    self.target = None
+                    self.robot.stop()
+                    return 0.
+                self.nav = Navigator(self.map)
+                self.nav.plan(self.target, optimistic=False, now_s=self.time)
+            goal = self.target
+            compass = self.nav.waypoint(f, goal, look=1.4)
+            if (goal - f.position[:, :2]).norm() < 2.2:
+                scale = 0.6
+        else:
+            goal = torch.as_tensor(goal_xy, dtype=torch.float32)[None] - self.offset
+            compass = goal
+        if self.frontier:
+            sketch = extract_local_sketch(self.map, f.position, f.yaw, 0, exploring_mode=exploring, now_s=self.time)
+            x = frontier_features(f, compass, self.last, self.dirs, self.mount, sketch, exploring, 2 * (1 - scale))
+        else:
+            x = torch.nan_to_num(features(f, goal, self.last, self.dirs, self.mount)).clamp(-5, 5)
         if self.state is not None:
             raw, self.state = self.net.run(None, {"features": x.numpy(), "state": self.state})
             a = np.clip(raw, -1, 1)
         else:
             a = np.clip(self.net.run(None, {"features": x.numpy()})[0], -1, 1)
         self.last = torch.as_tensor(a, dtype=torch.float32)
-        want, _ = self.shield(self.last * torch.tensor([MAX_V, MAX_W]), f)
+        command = self.last * torch.tensor([MAX_V, MAX_W])
+        command[:, 0].clamp_(-MAX_V * scale, MAX_V * scale)
+        want, _ = self.shield(command, f)
         want = want[0].numpy()
         self.cmd += np.clip(want - self.cmd, -self.accel, self.accel)
         self.robot.send(float(self.cmd[0]), float(self.cmd[1]))

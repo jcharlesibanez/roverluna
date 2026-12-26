@@ -8,13 +8,25 @@ import torch
 import warp as wp
 
 from . import field
+from .mapping import BIG, RES, TwoLevelMap, adaptive_lookahead, extract_local_sketch, travel_cost
 from .physics import Sim, quat_rotate, w3
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield
-from .sensors import MAX_V, MAX_W, N_FEATURES, Onboard, features
+from .sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, Onboard, features, frontier_features
 from .sun import direction
-from .terrain import make_world
+from .terrain import DATA, RES as TERRAIN_RES, make_world
+
+FRONTIER_KINDS = ("cave", "deep-cave", "hub-cave", "lola-cave", "cave", "surface")
+
+
+def available_terrain(kind, size):
+    if kind == "hub-cave" and size < 96:
+        return "deep-cave"
+    if kind == "lola-cave" and not (DATA / "lola" / "Site01.tif").exists():
+        return "deep-cave"
+    return kind
+
 
 COVER_RES, COVER_N, CROP = 0.4, 128, 16
 N_EXPLORE = CROP * CROP
@@ -26,7 +38,8 @@ def make_maps(kinds, count, seed, dmin=0.0, dmax=1.0, n=512, body=None):
     out, diff = [], []
     for i in range(count):
         d = dmin + (dmax - dmin) * (i // len(kinds)) / max((count - 1) // len(kinds), 1)
-        out.append(make_world(kinds[i % len(kinds)], seed + i, d, n, body=body))
+        kind = available_terrain(kinds[i % len(kinds)], n * TERRAIN_RES)
+        out.append(make_world(kind, seed + i, d, n, body=body))
         diff.append(d)
     return out, np.array(diff, np.float32)
 
@@ -43,18 +56,22 @@ def _pair_clear(t: field.Terrain, m: int, p: wp.array(dtype=wp.vec3), out: wp.ar
 
 
 class RoverlingEnv:
-    """Vectorized goal-reaching ("nav") or map-covering ("explore") for one roverling per world.
+    """Train one roverling per world on mapped frontier sorties or legacy navigation and exploration.
 
     Observations and actions are torch tensors on the GPU. Actions are in [-1, 1]:
     forward speed and turn rate.
     """
 
     def __init__(self, worlds, difficulty, nenv, task="nav", seed=0, noise=1.0, randomize=0.3, episode_s=60.0, auto_reset=True,
-                 shielded=0.0, waypoint_mix=0.0, shield_penalty=0.0, energy_stress=False, hard_bank=None, hard_share=0.35, body=None):
-        if task not in ("nav", "explore"):
-            raise ValueError(f"unknown task {task!r}: use nav or explore")
+                 shielded=None, waypoint_mix=0.0, shield_penalty=None, energy_stress=False, hard_bank=None, hard_share=0.35, body=None):
+        if task not in ("nav", "explore", "frontier"):
+            raise ValueError(f"unknown task {task!r}: use nav, explore or frontier")
         from .bodies import resolve_body
 
+        if shielded is None:
+            shielded = float(task == "frontier")
+        if shield_penalty is None:
+            shield_penalty = 0.08 if task == "frontier" else 0.
         self.body = resolve_body(body if body is not None else getattr(worlds[0], "body_id", "moon"))
         self.task, self.nenv, self.randomize, self.auto_reset = task, nenv, randomize, auto_reset
         self.waypoint_mix, self.shield_penalty, self.energy_stress = float(waypoint_mix), float(shield_penalty), bool(energy_stress)
@@ -86,6 +103,21 @@ class RoverlingEnv:
         self.leg_anchor, self.prev_heading = z(2), z(2)
         self.last_shield = z(dtype=torch.bool)
         self.last_shield_gap = z()
+        if task == "frontier":
+            from .mission import LEVEL_SPLIT, orbital_map, way_in
+
+            self.n_obs = N_FRONTIER_FEATURES
+            self.map = TwoLevelMap(nenv, self.size, dev)
+            self.orbital = torch.tensor(np.stack([orbital_map(w, self.map.n) for w in worlds]), device=dev) - LEVEL_SPLIT
+            self.ramps = torch.tensor(np.stack([way_in(w) for w in worlds]), dtype=torch.float32, device=dev)
+            self.mode_exploring, self.replan = z(dtype=torch.bool), z(dtype=torch.bool)
+            self.no_expand_s, self.caution_norm, self.caution_vmax = z(), z(), z()
+            self.known_floor_cells, self.way, self.rally = z(2), z(2), z(2)
+            self.rally_level, self.target_level = z(dtype=torch.long), z(dtype=torch.long)
+            self.target = self.goal[:, :2]
+            self.rows = torch.arange(nenv, device=dev)
+            self.V = self.portals = None
+            self.span = torch.ones(nenv, device=dev)
         self.cover = z(COVER_N, COVER_N, dtype=torch.bool)
         self.cover_count = z()
         self.reset()
@@ -155,6 +187,18 @@ class RoverlingEnv:
         p = self.points[maps, start]
         pose = pose_override if pose_override is not None else torch.cat([p[:, :2], (self._rand(k, 1) * 2 - 1) * np.pi], 1)
         under = under_override if under_override is not None else self.under[maps]
+        if self.task == "frontier":
+            # Start at a junction/passage or a random point on the entrance ramp.
+            ramp = self.under[maps] & (self._rand(k) < 0.35)
+            if goal_override is not None:
+                ramp &= ~torch.isfinite(goal_override[:, 0])
+            step = torch.randint(1, 8, (k,), device=self.device, generator=self.gen)
+            pose[ramp, :2] = self.ramps[maps[ramp], step[ramp]]
+            self.map.reset(envs)
+            self.map.set_split(envs, self.orbital[maps])
+            self.no_expand_s[envs], self.known_floor_cells[envs] = 0, 0
+            self.mode_exploring[envs] = self._rand(k) < 0.75
+            self.replan[envs] = True
         self.sim.reset(envs, maps, pose, under)
         self.sim.set_soil(envs, self.randomize, self.gen)
         az, el = self._rand(k) * 360, 1.0 + self._rand(k) ** 2 * 50
@@ -176,6 +220,9 @@ class RoverlingEnv:
         self.gain[envs] = 1 + 0.5 * self.randomize * (self._rand(k, 2) - 0.5)
         self.carrot_mode[envs] = (self._rand(k) < self.waypoint_mix) if self.waypoint_mix > 0 else False
         self.goal_idx[envs] = start
+        if self.task == "frontier":
+            self._reset_trail(envs, maps, pose, under, start, goal_override)
+            return
         self._next_goal(envs, goal)
         if goal_override is not None:
             has_ov = torch.isfinite(goal_override[:, 0])
@@ -185,6 +232,47 @@ class RoverlingEnv:
         if self.task == "explore":
             self.cover[envs] = False
             self.cover_count[envs] = 0
+
+    def _reset_trail(self, envs, maps, pose, under, start, goal_override):
+        """Seed a short prior odometry track for return practice, never a world mask."""
+        xy = pose[:, :2]
+        g = self.map.cell(xy)
+        self.rally[envs] = xy
+        self.rally_level[envs] = (self.onboard.est[envs, 0, 2] - 0.17 < self.map.split[envs, g[:, 1], g[:, 0]]).long()
+        replay = ~self.mode_exploring[envs]
+        if goal_override is not None:
+            replay |= torch.isfinite(goal_override[:, 0])
+        if not replay.any():
+            return
+        idx, mid = envs[replay], maps[replay]
+        origin = xy[replay]
+        partner = self.partners[mid, start[replay], 0]
+        prior = self.points[mid, partner, :2]
+        ramps = self.ramps[mid]
+        on_ramp = ((origin[:, None] - ramps).norm(dim=2) < 0.1).any(1)
+        prior = torch.where(on_ramp[:, None], ramps[:, 0], prior)
+        if goal_override is not None:
+            override = goal_override[replay, :2]
+            prior = torch.where(torch.isfinite(override), override, prior)
+        # Interpolate only between the spawn and a visible prior waypoint,
+        # capping the trail at four metres and stopping on discontinuities.
+        delta = prior - origin
+        end = delta * (4 / delta.norm(dim=1, keepdim=True).clamp(min=4))
+        track = origin[:, None] + end[:, None] * torch.linspace(0, 1, 33, device=self.device)[None, :, None]
+        x, y = track.unbind(2)
+        z = self.sim.heights(mid[:, None], x, y, under[replay, None])
+        ok = (z.diff(dim=1, prepend=z[:, :1]).abs() < 0.18).long().cumprod(1).bool()
+        ix, iy = self.map.cell(track).unbind(-1)
+        lv = (z < self.map.split[idx[:, None], iy, ix]).long()
+        key = ((2 * idx[:, None] + lv)[ok], iy[ok], ix[ok])
+        grid = self.map.grid
+        grid.lo[key] = grid.hi[key] = z[ok]
+        grid.been[key] = True
+        last = ok.sum(1) - 1
+        rows = torch.arange(len(idx), device=self.device)
+        self.rally[idx] = track[rows, last]
+        self.rally_level[idx] = lv[rows, last]
+        self.mode_exploring[idx] = False
 
     def _next_goal(self, envs, goal=None, relocalize=True):
         m, here = self.sim.map_id[envs].long(), self.goal_idx[envs]
@@ -197,6 +285,8 @@ class RoverlingEnv:
 
     def observe(self):
         self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
+        if self.task == "frontier":
+            return self._frontier_observation()
         goal = self.goal[:, :2]
         if self.task == "nav" and self.carrot_mode.any():
             # Track a moving 2.2 m lookahead carrot, matching Mission's Dijkstra lookahead.
@@ -241,9 +331,98 @@ class RoverlingEnv:
         y = pos[:, 1, None, None] + s * X + c * Y
         ix, iy = (x / COVER_RES).long().clamp(0, COVER_N - 1), (y / COVER_RES).long().clamp(0, COVER_N - 1)
         seen = self.cover[torch.arange(self.nenv, device=self.device)[:, None, None], iy, ix]
-        # A geofence: ground beyond the mission area counts as done, so there is no reason to go there.
-        fence = (x < 2.5) | (y < 2.5) | (x > self.size - 2.5) | (y > self.size - 2.5)
-        return (seen | fence).float().flatten(1)
+        return seen.float().flatten(1)
+
+    def _scan(self):
+        f = self.frame
+        self.map.update(f, self.onboard.dirs, self.onboard.mount[0], ~self.power.dead[:, 0])
+        self.now = self.steps * self.sim.control_dt
+        self.survey = self.map.survey(now_s=self.now)
+        cost, _, near, _ = self.survey
+        return (near & (cost < 40)).flatten(1).sum(1).view(self.nenv, 2).float()
+
+    def _geodesic(self):
+        pos = self.frame.position
+        x, y = self.map.cell(pos[:, :2]).unbind(1)
+        return self.distance_field[self.map.index(self.map.level(pos)), y, x]
+
+    def _plan_frontier(self, refresh):
+        pos = self.frame.position
+        cost, h, near, _ = self.survey
+        self.portals = self.map.portals(self.now, survey=self.survey)
+        xy, lv, found = self.map.choose(pos, self.rows, depth_w=22., now_s=self.now,
+                                         portals=self.portals, survey=self.survey)
+        # A relocated scout may explore again. Do not move a different
+        # environment's goal merely because one batch member reached its own.
+        self.mode_exploring &= ~refresh | found
+        goal = torch.where(self.mode_exploring[:, None], xy, self.rally)
+        self.target[refresh] = goal[refresh]
+        self.target_level[refresh] = torch.where(self.mode_exploring, lv, self.rally_level)[refresh]
+        x, y = self.map.cell(self.target).unbind(1)
+        seeds = torch.zeros_like(near)
+        k = self.map.index(self.target_level)
+        seeds[k, y, x] = True
+        self.span = self.portals.span[k, y, x].clamp(1., 4.)
+        self.V = travel_cost(cost, seeds, heights=h)
+        unit = torch.where(near & (cost < BIG / 2), 1., BIG)
+        self.distance_field = travel_cost(unit, seeds, heights=h) * RES
+        self.replan.zero_()
+        self.prev_dist = self._geodesic()
+
+    def _frontier_observation(self, scanned=False):
+        if not scanned:
+            self.known_floor_cells = self._scan()
+        if self.V is None or self.replan.any():
+            self._plan_frontier(self.replan)
+        f = self.frame
+        pos, level = f.position, self.map.level(f.position)
+        cost, h, _, _ = self.survey
+        scale, probing, _ = self.map.portal_caution(pos[:, :2], level, self.target, self.target_level, self.now,
+                                                   self.portals, self.mode_exploring)
+        self.caution_norm, self.caution_vmax = (1 - scale) * 2, scale * MAX_V
+        path = self.map.descend(self.V, h, pos, 10)
+        self.way = adaptive_lookahead(path, cost[self.map.index(level)], probing=probing)
+        sketch = extract_local_sketch(self.map, pos, f.yaw, level, exploring_mode=self.mode_exploring,
+                                      now_s=self.now, survey=self.survey)
+        return frontier_features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[0],
+                                 sketch, self.mode_exploring, self.caution_norm)
+
+    def _frontier_step(self, action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal):
+        self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
+        pos = self.frame.position
+        exploring = self.mode_exploring.clone()
+        count = self._scan()
+        delta = (count - self.known_floor_cells).clamp(min=0) * RES**2
+        self.known_floor_cells = torch.maximum(count, self.known_floor_cells)
+        area = delta[:, 0] * 0.5 + delta[:, 1] * 1.25
+        self.no_expand_s = torch.where(exploring & (area < 0.125), self.no_expand_s + self.sim.control_dt, 0.)
+        dist = self._geodesic()
+        progress = self.prev_dist - dist
+        self.prev_dist = dist
+        close = ((self.target - pos[:, :2]).norm(dim=1) < 0.6) & (self.map.level(pos) == self.target_level)
+        reached = ~exploring & close
+        r = -0.008 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
+        r -= 1.8 * (tilt - 0.35).clamp(0, 0.6) + 0.15 * hard_bump + 0.05 * (self.sim.bump[:, 0] > 1.)
+        requested = action[:, 0].abs() * MAX_V
+        r -= 0.12 * (requested - self.caution_vmax).clamp(min=0.) * (self.caution_norm > 0.3)
+        r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap + 0.08 * reversal.float()
+        expansion = 1.1 * (area * 3 / self.span).clamp(max=2.5)
+        approach = 0.35 * progress.clamp(-0.25, 0.25)
+        stagnation = 0.04 * (self.no_expand_s / 8).clamp(0, 1)
+        relocation = 1.6 * progress.clamp(-0.3, 0.3) + 3.5 * reached
+        r += torch.where(exploring, expansion + approach - stagnation, relocation)
+        stalled = exploring & (self.no_expand_s >= 10.)
+        if stalled.any():
+            idx = stalled.nonzero().flatten()
+            self.map.mark_taboo(idx, self.target_level[idx], self.target[idx], self.now[idx])
+            self.no_expand_s[idx] = 0
+            self.survey = self.map.survey(now_s=self.now)
+        self.mode_exploring = (exploring & ~stalled) | reached
+        x, y = self.map.cell(self.target).unbind(1)
+        blocked = self.survey[0][self.map.index(self.target_level), y, x] >= 40
+        self.replan |= (self.steps % 10 == 0) | close | stalled | blocked
+        info = dict(new_area=area * exploring, exploring=exploring, stalled=stalled, stagnation_penalty=stagnation)
+        return r, reached, dist, info
 
     # -- stepping --------------------------------------------------------------
 
@@ -252,6 +431,8 @@ class RoverlingEnv:
         want = torch.where(self.delay[:, None], self.pending, action) * self.gain
         self.pending = action
         cmd = want * torch.tensor([MAX_V, MAX_W], device=self.device)
+        if self.task == "frontier":
+            cmd[:, 0] = cmd[:, 0].clamp(-self.caution_vmax, self.caution_vmax)
         if self.has_shield.any():
             safe, touched = self.shield(cmd, self.frame)
             self.last_shield = torch.where(self.has_shield, touched, False)
@@ -292,7 +473,7 @@ class RoverlingEnv:
         self.prev_heading = torch.where(new_leg[:, None], leg_dir, self.prev_heading)
 
         broken = ~torch.isfinite(s.qpos).all(1) | ~torch.isfinite(s.qvel).all(1)
-        out = (pos[:, :2] < 1.5).any(1) | (pos[:, :2] > self.size - 1.5).any(1)
+        out = (pos[:, :2] < 0).any(1) | (pos[:, :2] >= self.size).any(1)
         tipped, stuck = tilt > 0.96, self.stuck_t > 15.0
         dead = self.power.dead[:, 0]
         reached = (dist < 0.6) & (self.task == "nav")
@@ -300,15 +481,19 @@ class RoverlingEnv:
 
         elec_w = (s.motor_energy[:, 0] / s.control_dt + self.power.internal_loss_w[:, 0]).clamp(max=60)
         e_coeff = 0.0020 if self.energy_stress else 0.0008
-        r = -0.01 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
-        r -= 1.5 * (tilt - 0.38).clamp(0, 0.6) + 0.12 * hard_bump + 0.04 * (s.bump[:, 0] > 1.0)
-        r -= 0.02 * (cmd[:, 0] < -0.02)
-        if self.shield_penalty > 0:
-            r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap
-            r -= 0.08 * (reversal & ~reached).float()
-        if self.task == "nav":
-            r += 1.6 * (self.prev_dist - dist).clamp(-0.3, 0.3) + 4.0 * reached
-            self.prev_dist = dist
+        extra = {}
+        if self.task == "frontier":
+            r, reached, dist, extra = self._frontier_step(action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal)
+        else:
+            r = -0.01 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
+            r -= 1.5 * (tilt - 0.38).clamp(0, 0.6) + 0.12 * hard_bump + 0.04 * (s.bump[:, 0] > 1.0)
+            r -= 0.02 * (cmd[:, 0] < -0.02)
+            if self.shield_penalty > 0:
+                r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap
+                r -= 0.08 * (reversal & ~reached).float()
+            if self.task == "nav":
+                r += 1.6 * (self.prev_dist - dist).clamp(-0.3, 0.3) + 4.0 * reached
+                self.prev_dist = dist
         self.last_action = action
         terminated = tipped | out | stuck | broken | dead
         r -= 12.0 * tipped + 4.0 * out + 5.0 * stuck + 2.0 * dead
@@ -318,7 +503,8 @@ class RoverlingEnv:
         info = dict(reached=reached, tipped=tipped & ~broken, out=out, stuck=stuck & ~tipped, dead=dead, broken=broken, dist=dist, tilt=tilt,
                     shield_touched=self.last_shield.clone(),
                     terminated=terminated, truncated=truncated & ~terminated, goals=self.goals_hit.clone(), steps=self.steps.clone())
-        hit = torch.nonzero(reached & ~done)[:, 0]
+        info.update(extra)
+        hit = torch.nonzero(reached & ~done & (self.task == "nav"))[:, 0]
         if len(hit):
             # In moving-carrot mode, keep accumulated odometry drift across chained waypoints.
             no_reloc = hit[self.carrot_mode[hit]]
@@ -328,7 +514,15 @@ class RoverlingEnv:
             if len(no_reloc):
                 self._next_goal(no_reloc, relocalize=False)
                 self.prev_heading[no_reloc] = 0.0
-        obs = self.observe()
+        if self.task == "frontier":
+            obs = self._frontier_observation(scanned=True)
+            # No portal after a return ends this episode, with no repeat arrival bonus.
+            exhausted = reached & ~self.mode_exploring
+            info["terminated"] |= exhausted
+            info["truncated"] &= ~exhausted
+            done |= exhausted
+        else:
+            obs = self.observe()
         if self.task == "explore":
             info["new_area"] = self._update_cover()
             r += 0.12 * info["new_area"].clamp(max=12)

@@ -5,7 +5,7 @@
 <div class="layout"><section>
 <canvas width="940" height="940" id="map" aria-label="Recorded robot positions and radio links"></canvas>
 <div class="controls"><button id="play">Play</button><input type="range" aria-label="Time" min="0" value="0" id="time"><output id="clock"></output></div>
-<p>Tracks use simulated positions. Dashed lines show the last radio exchange. Blue terrain marks a roofed tube. Grid +Y points up. A ring marks the science target when specified.</p>
+<p>Tracks use simulated positions. Dashed lines show the last radio exchange. Blue terrain marks a roofed tube. Cyan marks openings, coral marks rejected ground, diamonds mark rendezvous points and stars mark local leaders. Grid +Y points up. A ring marks the science target when specified.</p>
 </section><section>
 <h2 id="score"></h2><label for="events">Jump to five seconds before an event</label><br>
 <select id="events"><option value="">Select event</option></select>
@@ -26,11 +26,26 @@ const notes=(row.observations || []).map(note=>({...note,robot:'C'+note.team+' �
 for(const n of notes) el('events').add(new Option(n.time_s+' s  ·  '+n.robot+'  ·  '+n.label,n.time_s));
 frames[0].robots.forEach((r,i)=>el('robot').add(new Option(r.label,i)));
 function point(r){return [r.xyz[0]*940/size,940-r.xyz[1]*940/size]}
+let currentMap, overlay;
 function draw(){
   const t=+slider.value, f=frames[t];
   el('clock').textContent=f.time.toFixed(1)+' s';
-  el('score').textContent=f.recovered.toFixed(2)+'% recovered';
+  const map=data.maps?.[f.map];
+  el('score').textContent=(map ? map.discovered.toFixed(1)+'% discovered · ' : '')+f.recovered.toFixed(2)+'% recovered';
   ctx.drawImage(photo,0,0,940,940);
+  if(map){
+    if(currentMap!==f.map){
+      currentMap=f.map;
+      overlay=new Image();
+      overlay.onload=draw;
+      overlay.src='data:image/png;base64,'+map.png;
+    }
+    if(overlay.complete && overlay.naturalWidth) ctx.drawImage(overlay,0,0,940,940);
+    for(const [x,y] of map.rallies){
+      ctx.save();ctx.translate(x*940/size,940-y*940/size);ctx.rotate(Math.PI/4);
+      ctx.fillStyle='#ffd564';ctx.fillRect(-6,-6,12,12);ctx.restore();
+    }
+  }
   if(row.science){
     const s=row.science;
     ctx.strokeStyle='#ffca66';ctx.lineWidth=3;ctx.beginPath();
@@ -41,14 +56,14 @@ function draw(){
   for(const [a,b] of f.edges){ctx.beginPath();ctx.moveTo(...point(f.robots[a]));ctx.lineTo(...point(f.robots[b]));ctx.stroke()}
   ctx.setLineDash([]);
   f.robots.forEach((r,i)=>{
-    const color=colors[i%colors.length], [x,y]=point(r);
+    const color=colors[i%colors.length], [x,y]=point(r), label=r.label+(r.leader?" ★":"");
     ctx.strokeStyle=color;ctx.beginPath();
     for(let k=0;k<=t;k++)ctx.lineTo(...point(frames[k].robots[i]));
     ctx.stroke();ctx.fillStyle=color;ctx.strokeStyle='#101416';ctx.lineWidth=3;
     ctx.beginPath();ctx.arc(x,y,i===+el('robot').value?11:7,0,2*Math.PI);ctx.fill();ctx.stroke();
-    ctx.font='bold 16px system-ui';ctx.strokeText(r.label,x+10,y-9);ctx.fillText(r.label,x+10,y-9);
+    ctx.font='bold 16px system-ui';ctx.strokeText(label,x+10,y-9);ctx.fillText(label,x+10,y-9);
     const tr=el('rows').insertRow();
-    for(const v of [r.label,r.status,r.connected===null?'—':r.connected?'Up':'Down',(100*r.soc).toFixed(1)+'%',...r.cmd.map(x=>x.toFixed(2))]) tr.insertCell().textContent=v;
+    for(const v of [label,r.status,r.connected===null?'—':r.connected?'Up':'Down',(100*r.soc).toFixed(1)+'%',...r.cmd.map(x=>x.toFixed(2))]) tr.insertCell().textContent=v;
     tr.cells[0].style.color=color;
   });
   const occupied=f.robots.map(r=>{

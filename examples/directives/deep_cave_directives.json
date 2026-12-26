@@ -1,0 +1,42 @@
+{
+  "schema": "roverluna.directives.v1",
+  "knobs": {
+    "scope": "cave_only",
+    "reserve_soc": 0.16,
+    "return_speed": 0.20,
+    "risk": "balanced",
+    "prefer_sun_below_soc": 0.45
+  },
+  "zones": [
+    {
+      "name": "Deep cave priority",
+      "kind": "focus",
+      "shape": "circle",
+      "layer": "cave",
+      "weight": 2.5,
+      "center": [48.0, 48.0],
+      "radius": 28.0,
+      "points": [],
+      "scouts": []
+    }
+  ],
+  "objectives": [],
+  "triggers": [
+    {
+      "name": "Split at junctions",
+      "when": "Possible junction",
+      "action": "focus_here",
+      "radius_m": 10.0,
+      "weight": 4.0,
+      "max_fires": 3
+    },
+    {
+      "name": "Inspect craters",
+      "when": "Possible crater",
+      "action": "inspect_here",
+      "radius_m": 2.0,
+      "weight": 3.0,
+      "max_fires": 2
+    }
+  ]
+}

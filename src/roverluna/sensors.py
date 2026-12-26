@@ -84,6 +84,19 @@ def features(frame: SensorFrame, goal_xy, last_action, dirs, sensor):
 
 
 N_FEATURES = 2 * N_BEAMS + N_PROPRIO
+N_MODE = 2
+SKETCH_N, SKETCH_RES, SKETCH_CH = 20, 0.50, 3
+N_SKETCH = SKETCH_CH * SKETCH_N**2
+N_FRONTIER_FEATURES = N_FEATURES + N_MODE + N_SKETCH
+
+
+def frontier_features(frame, compass_xy, last_action, dirs, sensor, sketch_3ch, exploring_mode, caution_norm):
+    """Common simulator and flight layout. Preserve the legacy feature prefix."""
+    base = features(frame, compass_xy, last_action, dirs, sensor)
+    def scalar(value):
+        return torch.as_tensor(value, device=base.device, dtype=base.dtype).expand(base.shape[:-1])
+    mode = torch.stack((2 * scalar(exploring_mode) - 1, scalar(caution_norm).clamp(0, 1)), -1)
+    return torch.nan_to_num(torch.cat((base, mode, sketch_3ch.flatten(-3)), -1)).clamp(-5, 5)
 
 
 class Onboard:

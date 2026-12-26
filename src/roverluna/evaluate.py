@@ -8,9 +8,9 @@ from collections import defaultdict
 import torch
 
 from .env import RoverlingEnv, make_maps
-from .mapping import LidarMap, Navigator, pursue
+from .mapping import LidarMap, Navigator, extract_local_sketch, pursue
 from .safety import SafetyShield
-from .sensors import MAX_V, MAX_W, goal_vector
+from .sensors import MAX_V, MAX_W, frontier_features, goal_vector
 
 EVAL_SEED = 970_000  # training maps start at 10_000. Seeds 900_000 and 950_000 were used for tuning
 
@@ -50,7 +50,7 @@ def make_driver(name, env, policy=None, shield=True):
     """name: 'policy', 'planner' (lidar map, route planning, pure pursuit) or 'straight' (no perception)."""
     dev, n = env.device, env.nenv
     guard = SafetyShield((n,), env.onboard.dirs, env.onboard.mount[0], env.sim.control_dt, dev, gravity=env.body.gravity_m_s2)
-    lmap = LidarMap(n, env.size, dev) if name == "planner" else None
+    lmap = LidarMap(n, env.size, dev) if name == "planner" or getattr(policy, "frontier", False) else None
     nav = Navigator(lmap) if lmap else None
     scale = torch.tensor([MAX_V, MAX_W], device=dev)
 
@@ -68,6 +68,10 @@ def make_driver(name, env, policy=None, shield=True):
     def drive(obs, t):
         f, goal = env.frame, env.goal[:, :2]
         if name == "policy":
+            if getattr(policy, "frontier", False):
+                lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
+                sketch = extract_local_sketch(lmap, f.position, f.yaw, 0, exploring_mode=False)
+                obs = frontier_features(f, goal, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, False, 0.)
             cmd = policy(obs) * scale
         elif name == "planner":
             lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
@@ -136,6 +140,9 @@ def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seco
                             V = travel_cost(torch.where(near, cost, 6.0), seeds, 240)
                         way = lookahead(descend(V, start, 10), 2.2)
                         x = features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0])
+                        if getattr(nav, "frontier", False):
+                            sketch = extract_local_sketch(lmap, f.position, f.yaw, 0)
+                            x = frontier_features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, True, 0.)
                         a = nav(torch.nan_to_num(x).clamp(-5, 5))
                     obs, _, _, info = env.step(a * alive[:, None])
                     area = torch.where(alive, info["area"], area)

@@ -22,6 +22,7 @@ class Recorder:
     def __init__(self, sensors=None, *, replay=True):
         self.sensors = sensors
         self.events = []
+        self.maps = []
         self.frames = [] if replay else None
         self.last = {}
         self.recovered = 0
@@ -54,14 +55,36 @@ class Recorder:
                     self.events.append(dict(time_s=time, robot=label, event="Connected" if link else "Offline"))
                 self.last[label] = state, link
                 goal = m.goal[j-1].tolist() if j and m.V is not None else None
-                robots.append(dict(label=label, xyz=xyz[j], soc=soc[j], status=state, connected=link, cmd=command[j],
+                robots.append(dict(label=label, leader=bool(j and m.is_leader[j-1]), xyz=xyz[j], soc=soc[j], status=state, connected=link, cmd=command[j],
                                    odometry=odom[j], nearest=near[j], goal=goal))
         link = getattr(fleet, "links", first.links)[0]
         edges = link.triu(1).nonzero().tolist()
         frame = dict(time=time, robots=robots, edges=edges, recovered=self.recovered)
         self.digest.update(encode(frame).encode())
         if self.frames is not None:
+            if not self.maps or first.t % 10 == 1:
+                self.maps.append(self._map_frame(teams))
+            frame["map"] = len(self.maps) - 1
             self.frames.append(frame)
+
+    @staticmethod
+    def _map_frame(teams):
+        from .panel import COLORS, EDGE, TABOO
+
+        rgba = np.zeros((*teams[0].seen_by().shape, 4), np.uint8)
+        points, openings = [], 0
+        for mission in teams:
+            overlay = mission.frontier_overlay()
+            for i, color in enumerate(COLORS, 1):
+                rgba[(overlay & 63) == i] = (*color, 145)
+            rgba[overlay & 64 != 0] = (*EDGE, 255)
+            rgba[overlay & 128 != 0] = (*TABOO, 255)
+            telemetry = mission.frontier_telemetry()
+            points.extend(telemetry["rallies"])
+            openings += telemetry["open_frontiers"]
+        png = iio.imwrite("<bytes>", rgba[::-1], extension=".png")
+        fraction = Delivery.scores([m.delivery for m in teams])["observed_pct"][0]
+        return dict(png=base64.b64encode(png).decode(), rallies=points, openings=openings, discovered=float(fraction))
 
     def write(self, path, world, row):
         gy, gx = np.gradient(world.ground, world.res)
@@ -70,7 +93,7 @@ class Recorder:
         tube = (world.C - world.F > 0.5) & (world.hole < 0.5)
         rgb[tube] *= [0.55, 1, 1.5]
         png = iio.imwrite("<bytes>", rgb[::-1].astype("uint8"), extension=".png")
-        data = dict(row=row, size=world.size, frames=self.frames, terrain=base64.b64encode(png).decode())
+        data = dict(row=row, size=world.size, frames=self.frames, maps=self.maps, terrain=base64.b64encode(png).decode())
         template = (ASSETS / "replay.html").read_text()
         path.write_text(template.replace("{{bubbles.js}}", (ASSETS / "bubbles.js").read_text()).replace("{{css}}", (ASSETS / "report.css").read_text()).replace("{{data}}", encode(data)))
 

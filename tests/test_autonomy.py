@@ -244,3 +244,62 @@ def test_overhang_is_not_a_wall():
     m.hi[:, 30:66, 48] = 0.6  # a real wall
     m._clear_overhangs()
     assert m.cost()[0][0, 48, 48] > 1000
+
+
+def test_frontier_gru_roundtrip_pilot_and_sketch(tmp_path):
+    import onnxruntime as ort
+    from roverluna.ppo import _init_policy, load, save
+    from roverluna.sensors import N_FRONTIER_FEATURES, frontier_features
+
+    legacy = Policy()
+    save(legacy, tmp_path / "old.pt")
+    pi = _init_policy(tmp_path / "old.pt", "frontier", True, "cpu")
+    assert pi.frontier and pi.gru_a.input_size == 371
+    assert torch.equal(legacy.enc_a[0].conv.weight, pi.enc_a[0].conv.weight)
+    save(pi, tmp_path / "new.pt")
+    pi = load(tmp_path / "new.pt")
+    _, frame = read(plane())
+    f = frame.map(lambda t: t[None])
+    args = (f, torch.tensor([[26., 25.]]), torch.zeros(1, 2), beam_dirs(), MOUNT)
+    x = frontier_features(*args, torch.rand(1, 3, 20, 20), True, .5)
+    assert x.shape == (1, N_FRONTIER_FEATURES) == (1, 1795)
+    assert torch.allclose(x[:, :593], features(*args).clamp(-5, 5))
+    assert x[0, 593:595].tolist() == [1., .5]
+    path = export_onnx(pi, tmp_path / "frontier.onnx")
+    net = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    h = pi.init_state(1)
+    for _ in range(3):
+        a, hn = net.run(None, {"features": x.numpy(), "state": h.detach().numpy()})
+        act, h = pi.step(x, h)
+        assert np.allclose(act.detach().numpy(), a, atol=1e-5)
+        assert np.allclose(h.detach().numpy(), hn, atol=1e-5)
+    pilot = Pilot(SimRobot(plane(), (25., 25., 0.)), path)
+    assert pilot.tick((29., 25.)) > 3
+    assert pilot.map.known.any() and pilot.explore_step() is not None
+
+
+def test_frontier_env_observations_and_stagnation():
+    from roverluna.env import RoverlingEnv, make_maps
+    maps, diff = make_maps(["cave"], 1, 29, .3, .3, n=640)
+    env = RoverlingEnv(maps, diff, 4, task="frontier", seed=13, auto_reset=False)
+    env.mode_exploring[:] = True
+    env.no_expand_s[:] = 9.9
+    env.known_floor_cells[:] = 1e6
+    obs, reward, done, info = env.step(torch.zeros(4, 2, device=env.device))
+    assert obs.shape == (4, 1795) and torch.isfinite(reward).all()
+    assert (obs[:, 593] == -1).all() and not obs[:, -400:].any()
+    assert info["stalled"].all() and info["stagnation_penalty"].max() <= 0.04
+    assert env.map.grid.taboo.any() and not env.no_expand_s.any()
+    _, _, _, info = env.step(torch.zeros(4, 2, device=env.device))
+    assert not info["stagnation_penalty"].any()
+
+
+def test_forward_only_teacher_uses_the_onboard_compass():
+    from roverluna.ppo import _pursuit_teacher
+    from roverluna.sensors import MAX_V, MAX_W, N_BEAMS, N_FEATURES
+
+    obs = torch.zeros(3, N_FEATURES)
+    obs[:, 2*N_BEAMS:2*N_BEAMS+2] = torch.tensor([[1., 0.], [0., 1.], [0., -1.]])
+    obs[:, 2*N_BEAMS+2] = np.log1p(2.) / 2
+    cmd = _pursuit_teacher(obs) * torch.tensor([MAX_V, MAX_W])
+    assert torch.allclose(cmd, torch.tensor([[.43, 0.], [0., 1.], [0., -1.]]))

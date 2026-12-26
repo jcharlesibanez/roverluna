@@ -42,6 +42,18 @@ def test_linked_roverlings_hold_the_same_map(explored):
     assert float(m.team_area()[0]) > 150
 
 
+def test_waiting_scout_starts_speed_ramp_at_release():
+    _, m = start()
+    while m.t < 350 and m.explore_t[0] < m.launch_t[1]:
+        m.step()
+        if not m.driving[1]:
+            assert m.shield.speed[1] == 0 and not m.last_action[1].any()
+    while m.t < 350 and not m.driving[1]:
+        m.step()
+    assert m.driving[1]
+    assert abs(m.shield.speed[1]) <= m.shield.max_accel * m.sim.control_dt + 1e-6
+
+
 def test_film_is_written(explored, tmp_path):
     import imageio.v2 as imageio
 
@@ -128,3 +140,33 @@ def test_the_way_in_runs_from_the_top_of_the_ramp_to_the_roof():
     assert np.allclose(p[0], w.centerline[0, :2]) and np.linalg.norm(p[-1] - p[0]) > 8
     assert (w.hole[i[1:-1, 1], i[1:-1, 0]] > 0.5).all() and w.hole[i[-1, 1], i[-1, 0]] < 0.5
     assert np.isnan(way_in(make_world("surface", 4, 0.4))).all()
+
+
+def test_final_frontier_requires_surface_and_radio_before_finish():
+    _, m = start(kind="cave", n=1)
+    m.phase[:] = EXPLORE
+    m.explore_t[:] = 50
+    m.done_exploring[:] = m.homing[:] = True
+    f = m.onboard.read(m.power).map(lambda t: t[:, 1])
+    base = m.sim.pose()[0][0, 0]
+    m.map.set_split(slice(None), (base[2] - 2).reshape(1))
+    f.position[0] = base
+    f.position[0, 2] -= 6
+    m._dock(f)
+    assert not m.finished.any() and m._status()[1] == "Returning"
+    m.map.grid.lo[1, 10, 10] = m.map.grid.hi[1, 10, 10] = -5.
+    f.position[0] = base
+    f.position[0, 0] += 2
+    m.radio_tick = m.t
+    m.with_rover[:] = False
+    m._dock(f)
+    assert m.at_berth.all() and not m.finished.any()
+    assert not m.received.known[0, 1, 10, 10]
+    m.t += 1
+    m.driving[:] = True
+    m._dock(f)
+    assert m.finished.all() and m._status()[1] == "Finished"
+    assert m.received.known[0, 1, 10, 10] and not m.driving.any()
+    f.position[0, 0] += 1.2
+    m._dock(f)
+    assert not m.finished.any() and m._status()[1] == "Returning"

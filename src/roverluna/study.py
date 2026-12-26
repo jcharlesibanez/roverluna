@@ -358,7 +358,7 @@ def simulate(selection, policy_path, out, *, sensors_enabled=False, headless=Fal
     if not wp.is_cuda_available():
         torch.set_num_threads(1)
     policy = load(policy_path, "cuda:0" if wp.is_cuda_available() else "cpu")
-    if policy.explore:
+    if policy.explore and not getattr(policy, "frontier", False):
         raise ValueError("Study requires a navigation policy")
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Choose an empty output directory to preserve earlier trials: {out}")

@@ -8,3 +8,5 @@ MUJOCO_LOG.TXT
 *.mp4
 
 /lunar-planner.html
+notes/
+codexplan.md

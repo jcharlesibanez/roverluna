@@ -966,11 +966,14 @@ class SurveyScreen(Screen):
                 status = team["status"][s + 1] if team else "On the rover"
                 charge = team["charge"][s + 1] if team else 1.0
                 bad = status in ("Tipped over", "Out of power")
-                line = Text.assemble((" ● ", c), (f"{status:<{max(w - 14, 8)}}", (RED if bad else SOFT) + " reverse" * (chosen == (i, s + 1))))
+                leader = team and team.get("leaders") and team["leaders"][s] == s + 1
+                line = Text.assemble((" ★ " if leader else " ● ", c), (f"{status:<{max(w - 14, 8)}}", (RED if bad else SOFT) + " reverse" * (chosen == (i, s + 1))))
                 out.append(line.append_text(bar(charge, 6, RED if charge < 0.2 else c)).append(f"{100 * charge:4.0f}%", SOFT))
             out.append(Text(""))
         if now:
             count = sum(team["recorded"] for team in now["teams"])
+            openings = sum(t.get("open_frontiers", 0) for t in now["teams"])
+            out.append(Text.assemble((f"{openings} openings", "#5af5ff"), ("  Blocked", "#ff4b4b"), ("  ◆ Rally", "#ffd564")))
             out.append(Text(f"{count} observations", style=f"bold {INK}"))
             if now["log_error"]:
                 out.append(Text("Could not save log · " + now["log_error"], style=RED))

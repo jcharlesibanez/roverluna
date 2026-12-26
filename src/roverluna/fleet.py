@@ -160,7 +160,7 @@ class Fleet:
             sun = direction(SUN_AZIMUTH, SUN_ELEVATION)
         self.missions = [
             Mission([site.world], [np.array([r.x, r.y, 0.0], np.float32)], policy, r.roverlings, True, sun, seed=site.seed + i, drive_out=0.0,
-                    design=design, soc=soc, deadline_s=deadline_s, depth_w=12.0 if i == first else 0.0, body=self.body)
+                    design=design, soc=soc, deadline_s=deadline_s, depth_w=None if i == first else 0.0, cave_only=i == first, body=self.body)
             for i, r in enumerate(rovers)
         ]
         for i, m in enumerate(self.missions):
@@ -226,6 +226,8 @@ class Fleet:
             hi = torch.cat([cut(m.map.grid.hi, s) for m, s in members])
             hi = torch.where(hi < lo + HEADROOM, hi, -BIG).amax(0)
             been = torch.cat([cut(m.map.grid.been, s) for m, s in members]).any(0)
+            memory = {name: torch.stack([cut(getattr(m.map.grid, name), s) for m, s in members]).amax(0)
+                      for name in ("taboo", "taboo_until", "taboo_strikes", "ray_void")}
             for m, s in members:
                 g, split = m.map.grid, m.map.split[s]
                 for v, here in enumerate((lo >= split, lo < split)):
@@ -234,6 +236,9 @@ class Fleet:
                     g.lo[b] = torch.where(here, torch.minimum(g.lo[b], lo), g.lo[b])
                     g.hi[b] = torch.where(here, torch.maximum(g.hi[b], hi), g.hi[b])
                     g.been[b] |= here & been
+                    for name, values in memory.items():
+                        layer = getattr(g, name)
+                        layer[b] = torch.maximum(layer[b], values[v])
                     g._clear_overhangs(b)
 
     def _survey(self):
@@ -264,7 +269,7 @@ class Fleet:
         area = np.bincount(owner.ravel(), minlength=len(self.missions) + 1)[1:] * self.res**2
         teams = [
             dict(pos=m.sim.pose()[0][0, :, :2].cpu().numpy(), status=m._status(), charge=m.power.soc[0].tolist(), area=float(a), out=int(m.phase[0]) == 3,
-                 observations=m.notes.recent(self.time), latest=m.notes.events[-3:], recorded=len(m.notes.events))
+                 **m.frontier_telemetry(), overlay=m.frontier_overlay(), observations=m.notes.recent(self.time), latest=m.notes.events[-3:], recorded=len(m.notes.events))
             for m, a in zip(self.missions, area)
         ]
         done = all(s in TROUBLE + ("Finished",) for t in teams for s in t["status"][1:])
