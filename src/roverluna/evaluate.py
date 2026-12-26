@@ -8,7 +8,7 @@ from collections import defaultdict
 import torch
 
 from .env import RoverlingEnv, make_maps
-from .mapping import LidarMap, Navigator, extract_local_sketch, pursue
+from .mapping import LidarMap, Navigator, extract_local_sketch, pursue, straight_path, terrain_caution_alpha
 from .safety import SafetyShield
 from .sensors import MAX_V, MAX_W, frontier_features, goal_vector
 
@@ -53,9 +53,11 @@ def make_driver(name, env, policy=None, shield=True):
     lmap = LidarMap(n, env.size, dev) if name == "planner" or getattr(policy, "frontier", False) else None
     nav = Navigator(lmap) if lmap else None
     scale = torch.tensor([MAX_V, MAX_W], device=dev)
+    alpha = torch.zeros(n, device=dev)
 
     def reset(idx):
         guard.reset(idx)
+        alpha[idx] = 0
         if lmap:
             lmap.reset(idx)
         if policy is not None and hasattr(policy, "reset_state"):
@@ -71,8 +73,13 @@ def make_driver(name, env, policy=None, shield=True):
             if getattr(policy, "frontier", False):
                 lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
                 sketch = extract_local_sketch(lmap, f.position, f.yaw, 0, exploring_mode=False)
-                obs = frontier_features(f, goal, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, False, 0.)
+                path = straight_path(lmap, f.position[:, :2], goal)
+                alpha[:], ceiling = terrain_caution_alpha(f, 1.0, lmap.cost()[0], path, alpha)
+                obs = frontier_features(f, goal, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, False, alpha)
             cmd = policy(obs) * scale
+            if getattr(policy, "frontier", False):
+                vmax = ceiling * MAX_V
+                cmd[:, 0] = cmd[:, 0].clamp(-vmax, vmax)
         elif name == "planner":
             lmap.update(f, env.onboard.dirs, env.onboard.mount[0])
             if t % 10 == 0:
@@ -123,6 +130,7 @@ def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seco
             scale = torch.tensor([MAX_V, MAX_W], device=dev)
             obs, alive = env.reset(), torch.ones(n, dtype=torch.bool, device=dev)
             area, fails, lmap, way = torch.zeros(n, device=dev), 0, LidarMap(n, env.size, dev), None
+            caution = torch.zeros(n, device=dev)
             with torch.no_grad():
                 for t in range(int(seconds / env.sim.control_dt)):
                     if name == "learned":
@@ -138,11 +146,13 @@ def compare_explore(explorer, nav, kinds=("surface", "cave"), n=48, maps=6, seco
                             c = lmap.cell(target)
                             seeds[torch.arange(n, device=dev), c[:, 1], c[:, 0]] = True
                             V = travel_cost(torch.where(near, cost, 6.0), seeds, 240)
-                        way = lookahead(descend(V, start, 10), 2.2)
+                        path = descend(V, start, 10)
+                        way = lookahead(path, 2.2)
                         x = features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0])
                         if getattr(nav, "frontier", False):
                             sketch = extract_local_sketch(lmap, f.position, f.yaw, 0)
-                            x = frontier_features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, True, 0.)
+                            caution, _ = terrain_caution_alpha(f, 1.0, lmap.cost()[0], path, caution)
+                            x = frontier_features(f, way, env.last_action, env.onboard.dirs, env.onboard.mount[0], sketch, True, caution)
                         a = nav(torch.nan_to_num(x).clamp(-5, 5))
                     obs, _, _, info = env.step(a * alive[:, None])
                     area = torch.where(alive, info["area"], area)

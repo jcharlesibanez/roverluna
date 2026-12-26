@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 import warp as wp
 
-from .sensors import N_AZ, SKETCH_N, SKETCH_RES, SensorFrame, level_points
+from .sensors import N_AZ, SKETCH_N, SKETCH_RES, SensorFrame, level_points, proprio_instability
 
 RES = 0.25  # m per map cell
 MAP_RANGE = 7.0  # m: beyond this, returns are too sparse to map
@@ -402,7 +402,7 @@ class Navigator:
 def pursue(g, vmax=0.42):
     """Turn toward a point in the heading frame, and drive when roughly facing it."""
     a = torch.atan2(g[..., 1], g[..., 0])
-    v = vmax * (1 - a.abs() / 0.9).clamp(0, 1) * (g.norm(dim=-1) / 0.5).clamp(0.3, 1)
+    v = vmax * (1 - a.abs() / 0.9).clamp(0, 1) * (g.norm(dim=-1) / 0.5).clamp(0.3, 1.0)
     return torch.stack([v, (1.8 * a).clamp(-1.0, 1.0)], -1)
 
 
@@ -829,9 +829,40 @@ class TwoLevelMap:
         return torch.stack(out, 1)
 
 
+def straight_path(grid, a, b, steps=6):
+    """Cells on the straight line from a towards b, one map cell apart, for drivers that steer without a route."""
+    d = b - a
+    dist = d.norm(dim=1, keepdim=True)
+    t = torch.arange(steps + 1, device=a.device)[None, :] * RES
+    return grid.cell(a[:, None] + (d / dist.clamp(min=1e-3))[:, None] * torch.minimum(t, dist)[..., None])
+
+
+def terrain_caution_alpha(frame, scale, cost, path, prev_alpha, slip=None):
+    """How much care the ground asks for, 0 to 1, and the share of full speed to allow.
+
+    It is the worst of a narrow portal (`scale` from portal_caution), the map 1.5 m along `path`, and the chassis itself.
+    It rises at once and fades over about a second, so a scout does not speed up between two rocks. `cost` may hold one
+    or two levels per scout. Where the path passes between levels, the easier one is the ground that it drives on.
+    """
+    B = len(path)
+    cells = path[:, : int(1.5 / RES) + 1]
+    row = torch.arange(B, device=path.device)[:, None]
+    ground = cost.view(B, -1, *cost.shape[-2:]).amin(1)[row, cells[..., 1], cells[..., 0]]
+    worst = torch.where(ground < BIG / 2, ground, 0.0).amax(1)
+    scale = torch.as_tensor(scale, device=path.device, dtype=cost.dtype).expand(B)
+    raw = torch.maximum((2 * (1 - scale)).clamp(0, 1), ((worst - 2.5) / 24).clamp(0, 1))
+    raw = torch.maximum(raw, proprio_instability(frame, slip))
+    alpha = torch.maximum(raw, 0.80 * prev_alpha)
+    return alpha, 1 - (1 - scale.clamp(max=0.65)) * ((alpha - 0.25) / 0.75).clamp(0, 1)
+
+
 def extract_local_sketch(lmap_or_twomap, pos, yaw, level, partition_mask=None, exploring_mode=True, now_s=0.,
                          *, survey=None, boundary=None):
-    """Heading up, left to the left. Pool each pixel's four subcells so thin edges survive."""
+    """Heading up, left to the left: easy ground, hard ground, and openings to explore, each from 0 to 1.
+
+    Easy ground fades from smooth floor to rubble, and is brightest where a scout has driven without trouble. Hard ground
+    does the opposite, up to 1 for walls and for places given up on. Each pixel pools four subcells, so thin edges survive.
+    """
     m = lmap_or_twomap
     two = isinstance(m, TwoLevelMap)
     grid = m.grid if two else m
@@ -855,9 +886,12 @@ def extract_local_sketch(lmap_or_twomap, pos, yaw, level, partition_mask=None, e
     def channels(rows):
         idx = rows, y, x
         friction = grid.friction[idx]
-        safe = torch.where(grid.been[idx] & (friction < 0.3), 1., 0.55 * (near[idx] & (cost[idx] < 40)))
-        hazard = torch.maximum((near[idx] & (cost[idx] >= 60)).float(), friction)
-        hazard = torch.maximum(hazard, torch.maximum(grid.bad[idx], grid.taboo[idx] * (grid.taboo_until[idx] > now)))
+        rough = torch.where(near[idx], ((cost[idx] - 1.5) / 38).clamp(0, 1), 0.)
+        passable = near[idx] & (cost[idx] < 60)
+        proven = grid.been[idx] & (friction < 0.25) & (rough < 0.35)
+        safe = passable * torch.where(proven, 1., (0.85 - 0.60 * rough).clamp(0.20, 0.85))
+        hazard = torch.maximum((near[idx] & ~passable).float(), torch.maximum(0.80 * rough, friction))
+        hazard = torch.maximum(hazard, torch.maximum(grid.bad[idx].clamp(0, 1), grid.taboo[idx] * (grid.taboo_until[idx] > now)))
         active = boundary[idx]
         chosen = active if partition_mask is None else active & partition_mask.reshape_as(cost)[idx].bool()
         return torch.stack([safe, hazard, active, chosen], 1)
@@ -873,6 +907,7 @@ def extract_local_sketch(lmap_or_twomap, pos, yaw, level, partition_mask=None, e
         channels_here = torch.maximum(channels_here, channels(other) * linked[:, None])
     pixels = F.max_pool2d(channels_here * inside[:, None], 2)
     safe, hazard, active, chosen = pixels.unbind(1)
+    safe = safe * (hazard < 0.95)  # a pixel with a wall in it is not easy ground
     front = torch.where(chosen.flatten(1).any(1)[:, None, None], chosen, active)
     explore = torch.as_tensor(exploring_mode, device=dev).reshape(-1, 1, 1)
     return torch.stack((safe, hazard, front * explore), 1).float().clamp(0, 1)

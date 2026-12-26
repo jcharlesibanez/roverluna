@@ -68,6 +68,40 @@ def goal_vector(frame: SensorFrame, goal_xy):
     return torch.stack([c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1]], -1)
 
 
+def onboard_slip(frame: SensorFrame, prev_xy=None, dt=0.2, track=0.42):
+    """How badly the wheels slip or stall, 0 to 1, from encoders, motor current, gyro and odometry alone.
+
+    Pass the last odometry position to also catch wheels that spin while the roverling does not advance.
+    """
+    rim = frame.wheel_speed.abs().mean(-1)
+    load = frame.motor_load.abs().mean(-1)
+    turn = (frame.wheel_speed[..., 1] - frame.wheel_speed[..., 0]) / track
+    skid = (((turn - frame.gyro[..., 2]).abs() - 0.18) / 0.75).clamp(0, 1) * ((rim > 0.05) | (load > 0.25))
+    stall = ((load - 0.42) / 0.40).clamp(0, 1) * (1 - (rim / 0.10).clamp(0, 1))
+    slip = torch.maximum(skid, stall)
+    if prev_xy is not None:
+        went = (frame.position[..., :2] - prev_xy).norm(dim=-1) / max(dt, 1e-3)
+        rolled = frame.wheel_speed.mean(-1).abs()
+        slip = torch.maximum(slip, ((rolled - went - 0.08) / 0.25).clamp(0, 1) * (rolled > 0.10))
+    return slip.clamp(0, 1)
+
+
+def proprio_instability(frame: SensorFrame, slip=None):
+    """How close the chassis is to losing its footing, 0 to 1: bouncing, leaning, slipping, or turning on a slope.
+
+    In lunar gravity a wheel is off the ground well before the tilt looks alarming, but the gyro shows it at once.
+    `gravity` points up in the body frame, so its x part is positive with the nose uphill and negative with it downhill.
+    """
+    up, gyro = frame.gravity, frame.gyro
+    slip = onboard_slip(frame) if slip is None else slip
+    tilt = torch.acos(up[..., 2].clamp(-1, 1))
+    pitch = torch.maximum(up[..., 0], -1.15 * up[..., 0])
+    bounce = ((gyro[..., :2].norm(dim=-1) - 0.15) / 0.55).clamp(0, 1)
+    lean = ((1.35 * up[..., 1].abs() + 0.85 * pitch - 0.14) / 0.34).clamp(0, 1)
+    turn = (gyro[..., 2].abs() * ((tilt - 0.18) / 0.28).clamp(0, 1) / 0.65).clamp(0, 1)
+    return torch.maximum(torch.maximum(bounce, lean), torch.maximum(0.75 * slip, turn)).clamp(0, 1)
+
+
 def features(frame: SensorFrame, goal_xy, last_action, dirs, sensor):
     """Policy input: two lidar channels (closeness, height) followed by N_PROPRIO numbers."""
     pts = level_points(frame, dirs, sensor)
@@ -97,6 +131,53 @@ def frontier_features(frame, compass_xy, last_action, dirs, sensor, sketch_3ch, 
         return torch.as_tensor(value, device=base.device, dtype=base.dtype).expand(base.shape[:-1])
     mode = torch.stack((2 * scalar(exploring_mode) - 1, scalar(caution_norm).clamp(0, 1)), -1)
     return torch.nan_to_num(torch.cat((base, mode, sketch_3ch.flatten(-3)), -1)).clamp(-5, 5)
+
+
+def _ramp(value, lo, hi):
+    return ((value - lo) / (hi - lo)).clamp(0, 1)
+
+
+def attention_triggers(x):
+    """The five reasons to pay attention, each 0 to 1, for rows of frontier features: rough or close ground in the lidar, rough
+    ground on the map ahead, caution from outside, a sharp turn, and a chassis that is bouncing, leaning or slipping."""
+    rings = lambda a: a.reshape(-1, len(ELEV), N_AZ)
+    close, height = rings(x[:, :N_BEAMS]), rings(x[:, N_BEAMS : 2 * N_BEAMS])
+    prop, mode = x[:, 2 * N_BEAMS : N_FEATURES], x[:, N_FEATURES : N_FEATURES + N_MODE]
+    sketch = x[:, N_FEATURES + N_MODE :].reshape(-1, SKETCH_CH, SKETCH_N, SKETCH_N)
+    at = lambda metres: float(np.exp(-metres / 3.0))  # closeness of a return at this range
+
+    ahead = lambda a: torch.cat((a[..., -3:], a[..., :4]), -1)  # 34 degrees to each side
+    c, h = ahead(close), ahead(height)
+    # The five steep rings meet level ground within 1.8 m. Steps between them are rocks, and overall rise is a slope.
+    near = (c[:, :5] > at(2.2)).to(x.dtype)
+    ground = h[:, :5] * near
+    step = ((ground[:, 1:] - ground[:, :-1]).abs() * near[:, 1:] * near[:, :-1]).flatten(1).amax(1)
+    lidar = torch.maximum(_ramp(step, 0.12, 0.28), _ramp(ground.abs().flatten(1).amax(1), 0.24, 0.55))
+    # The next three rings pass over level ground there, so a return within 2.2 m is an obstacle or a wall.
+    lidar = torch.maximum(lidar, _ramp(c[:, 5:8].flatten(1).amax(1), at(2.2), at(0.9)))
+    left, right = (close[:, 5:8, k : k + 6].flatten(1).amax(1) for k in (5, 22))
+    lidar = torch.maximum(lidar, _ramp(torch.minimum(left, right), at(1.5), at(0.85)))
+
+    # Only the strip that the wheels will cross in the next 2 m. Walls to the side are for the lidar to judge.
+    mapped = _ramp(sketch[:, 1, 6:10, 9:11].flatten(1).mean(1), 0.20, 0.65)
+    caution = mode[:, 1].clamp(0, 1)
+    turn = _ramp(torch.atan2(prop[:, 1], prop[:, 0]).abs(), 0.55, 1.50)
+
+    lean = prop[:, 4:6] / 3
+    up = torch.cat((lean, (1 - lean.square().sum(1, keepdim=True)).clamp(min=0).sqrt()), 1)
+    none = torch.zeros_like(caution)
+    chassis = proprio_instability(SensorFrame(none, up, prop[:, 6:9] * MAX_W, prop[:, 9:11] * MAX_V, prop[:, 11:13],
+                                              none, none, none, none, none))
+    return torch.stack((lidar, mapped, caution, turn, chassis), 1)
+
+
+def alpha_from_features(x):
+    """How much attention the ground needs, from 0 (cruise) to 1 (the network drives), for each row of frontier features.
+
+    It reads only what the policy itself sees, so training, missions and the exported ONNX file agree. The strongest trigger
+    sets it, through an eighth-power sum, which is a maximum without corners.
+    """
+    return attention_triggers(x).pow(8).sum(1).pow(1 / 8).clamp(0, 1)
 
 
 class Onboard:

@@ -8,16 +8,16 @@ import torch
 import warp as wp
 
 from . import field
-from .mapping import BIG, RES, TwoLevelMap, adaptive_lookahead, extract_local_sketch, travel_cost
+from .mapping import BIG, RES, TwoLevelMap, adaptive_lookahead, extract_local_sketch, terrain_caution_alpha, travel_cost
 from .physics import Sim, quat_rotate, w3
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield
-from .sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, Onboard, features, frontier_features
+from .sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, Onboard, features, frontier_features, onboard_slip
 from .sun import direction
 from .terrain import DATA, RES as TERRAIN_RES, make_world
 
-FRONTIER_KINDS = ("cave", "deep-cave", "hub-cave", "lola-cave", "cave", "surface")
+FRONTIER_KINDS = ("cave-course", "cave", "deep-cave", "hub-cave", "lola-cave", "cave-course")
 
 
 def available_terrain(kind, size):
@@ -111,7 +111,9 @@ class RoverlingEnv:
             self.orbital = torch.tensor(np.stack([orbital_map(w, self.map.n) for w in worlds]), device=dev) - LEVEL_SPLIT
             self.ramps = torch.tensor(np.stack([way_in(w) for w in worlds]), dtype=torch.float32, device=dev)
             self.mode_exploring, self.replan = z(dtype=torch.bool), z(dtype=torch.bool)
-            self.no_expand_s, self.caution_norm, self.caution_vmax = z(), z(), z()
+            self.no_expand_s, self.caution_vmax, self.slip = z(), z(), z()
+            self.alpha_ema, self.prev_alpha = z(), z()  # caution now, and one step ago
+            self.lit_threshold = max(3.0, 0.08 * self.body.solar_flux_w_m2)
             self.known_floor_cells, self.way, self.rally = z(2), z(2), z(2)
             self.rally_level, self.target_level = z(dtype=torch.long), z(dtype=torch.long)
             self.target = self.goal[:, :2]
@@ -197,6 +199,7 @@ class RoverlingEnv:
             self.map.reset(envs)
             self.map.set_split(envs, self.orbital[maps])
             self.no_expand_s[envs], self.known_floor_cells[envs] = 0, 0
+            self.alpha_ema[envs] = self.prev_alpha[envs] = self.slip[envs] = 0
             self.mode_exploring[envs] = self._rand(k) < 0.75
             self.replan[envs] = True
         self.sim.reset(envs, maps, pose, under)
@@ -379,17 +382,23 @@ class RoverlingEnv:
         cost, h, _, _ = self.survey
         scale, probing, _ = self.map.portal_caution(pos[:, :2], level, self.target, self.target_level, self.now,
                                                    self.portals, self.mode_exploring)
-        self.caution_norm, self.caution_vmax = (1 - scale) * 2, scale * MAX_V
         path = self.map.descend(self.V, h, pos, 10)
+        self.alpha_ema, ceiling = terrain_caution_alpha(f, scale, cost, path, self.prev_alpha, self.slip)
+        self.caution_vmax = ceiling * MAX_V
         self.way = adaptive_lookahead(path, cost[self.map.index(level)], probing=probing)
         sketch = extract_local_sketch(self.map, pos, f.yaw, level, exploring_mode=self.mode_exploring,
                                       now_s=self.now, survey=self.survey)
         return frontier_features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[0],
-                                 sketch, self.mode_exploring, self.caution_norm)
+                                 sketch, self.mode_exploring, self.alpha_ema)
 
     def _frontier_step(self, action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal):
+        before, self.prev_alpha = self.frame.position[:, :2], self.alpha_ema
         self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
         pos = self.frame.position
+        # The map remembers slip and shield stops exactly as it does on a mission.
+        self.slip = onboard_slip(self.frame, before, self.sim.control_dt)
+        self.map.mark_experience(pos, ~self.power.dead[:, 0], torch.maximum(self.slip, 0.7 * (self.shield.hindered & self.has_shield).float()),
+                                 (self.frame.light > self.lit_threshold).float())
         exploring = self.mode_exploring.clone()
         count = self._scan()
         delta = (count - self.known_floor_cells).clamp(min=0) * RES**2
@@ -403,8 +412,13 @@ class RoverlingEnv:
         reached = ~exploring & close
         r = -0.008 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
         r -= 1.8 * (tilt - 0.35).clamp(0, 0.6) + 0.15 * hard_bump + 0.05 * (self.sim.bump[:, 0] > 1.)
+        # A wheel leaves the ground before the tilt is alarming, so charge for bouncing, for leaning sideways, for
+        # turning on a slope and for slipping.
+        bounce, roll = self.frame.gyro[:, :2].norm(dim=1), self.frame.gravity[:, 1].abs()
+        r -= 0.35 * (bounce - 0.25).clamp(0, 1.5) ** 2 + 0.85 * (roll - 0.22).clamp(0, 0.5)
+        r -= 0.45 * cmd[:, 1].abs() / MAX_W * ((tilt - 0.20) / 0.30).clamp(0, 1) + 0.18 * (self.slip - 0.25).clamp(0, 1)
         requested = action[:, 0].abs() * MAX_V
-        r -= 0.12 * (requested - self.caution_vmax).clamp(min=0.) * (self.caution_norm > 0.3)
+        r -= 0.12 * (requested - self.caution_vmax).clamp(min=0.) * (self.alpha_ema > 0.3)
         r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap + 0.08 * reversal.float()
         expansion = 1.1 * (area * 3 / self.span).clamp(max=2.5)
         approach = 0.35 * progress.clamp(-0.25, 0.25)
@@ -496,7 +510,7 @@ class RoverlingEnv:
                 self.prev_dist = dist
         self.last_action = action
         terminated = tipped | out | stuck | broken | dead
-        r -= 12.0 * tipped + 4.0 * out + 5.0 * stuck + 2.0 * dead
+        r -= (14.0 if self.task == "frontier" else 12.0) * tipped + 4.0 * out + 5.0 * stuck + 2.0 * dead
         self.goals_hit += reached
         truncated = self.steps >= self.max_steps
         done = terminated | truncated

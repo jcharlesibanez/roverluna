@@ -1,3 +1,5 @@
+## psa: i heavily used ai to write this. but i think ik what im doing
+
 # roverluna
 
 A training environment where autonomous robots learn to drive and explore on the Moon, on the surface and
@@ -203,7 +205,8 @@ after it parks and uploads its map and notes. A scout under the rover in a tube 
 593 navigation features, mode and caution, and a heading-up 20 × 20 sketch covering 10 m. Its channels show
 known floor and wheel tracks, obstacles and slip, and active frontiers. The frontier channel goes dark during
 relocation. The legacy `nav` and `explore` tasks remain available. A frontier ONNX model accepts the sketch and
-a recurrent state. `Pilot.tick(goal)` uses relocation mode and `Pilot.explore_step()` picks a local opening.
+a recurrent state. On easy ground a frontier policy steers straight at its waypoint. Rough ground, sharp turns
+and a tilting or slipping chassis hand control to the network. `Pilot.tick(goal)` uses relocation mode and `Pilot.explore_step()` picks a local opening.
 
 ```bash
 roverluna train --task frontier --world-size 96 --envs 24 --maps 18 --minutes 14 --out runs/frontier
@@ -214,7 +217,7 @@ roverluna improve --candidate-init runs/frontier/policy.pt --world-size 96 --ene
 Use `--init` to resume training or transfer LiDAR encoders. With a feedforward navigation teacher,
 `--imitate-updates 600` also transfers steering on sampled observations before PPO. Without `--init`,
 the same option teaches forward-only pure pursuit from the onboard compass. Reduce `--envs` if
-the two-level maps exceed device memory. The default training mix includes five caves per surface world.
+the two-level maps exceed device memory. The default training mix is all caves, a third of them compact obstacle courses (`cave-course`).
 The hub needs at least 96 m. Smaller maps substitute a deep cave, as do offline runs missing the LOLA file.
 
 Improvement compares policies on identical held-out terrain seeds. It rewards passable square metres received

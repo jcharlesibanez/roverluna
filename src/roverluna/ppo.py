@@ -11,7 +11,8 @@ import torch
 import torch.nn as nn
 
 from .env import CROP, FRONTIER_KINDS, N_EXPLORE, RoverlingEnv, make_maps
-from .sensors import ELEV, MAX_V, MAX_W, N_AZ, N_BEAMS, N_FEATURES, N_MODE, N_PROPRIO, SKETCH_CH, SKETCH_N
+from .mapping import pursue
+from .sensors import ELEV, MAX_V, MAX_W, N_AZ, N_BEAMS, N_FEATURES, N_MODE, N_PROPRIO, SKETCH_CH, SKETCH_N, alpha_from_features
 
 FAILS = ("tipped", "stuck", "out", "dead", "broken")
 
@@ -28,9 +29,17 @@ class RingConv(nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, explore=False, hidden=256, recurrent=False, frontier=False):
+    """Driver networks. A frontier policy shares the wheels with a plain cruise controller.
+
+    On easy ground it steers smoothly at the waypoint, and as the ground gets harder the network takes over (see
+    alpha_from_features). The blend is part of the network, so training, missions and the ONNX file all drive alike.
+    It also scales the gradient, so uneventful driving does not overwrite what was learned on rough ground.
+    """
+
+    def __init__(self, explore=False, hidden=256, recurrent=False, frontier=False, blend=None):
         super().__init__()
         self.frontier = frontier
+        self.blend = frontier if blend is None else blend
         self.explore = explore and not frontier
         self.hidden = hidden
         self.recurrent = recurrent
@@ -88,15 +97,29 @@ class Policy(nn.Module):
             parts.append(crop(x[:, N_FEATURES : N_FEATURES + N_EXPLORE].reshape(x.shape[0], 1, CROP, CROP)))
         return torch.cat(parts, 1)
 
+    def _cruise_action(self, x):
+        """Steer smoothly at the compass waypoint, at full speed when facing it."""
+        prop = x[:, 2 * N_BEAMS : N_FEATURES]
+        dist = torch.expm1(2 * prop[:, 2:3].clamp(-1, 3)).clamp(min=0)
+        cmd = pursue(prop[:, :2] * dist, vmax=MAX_V)
+        return torch.stack((cmd[:, 0] / MAX_V, cmd[:, 1] / MAX_W), 1).clamp(-1, 1)
+
+    def _mean(self, x, h):
+        """The action that the network asks for, blended with cruising if this policy does that."""
+        if not self.blend:
+            return self.actor(h)
+        alpha = alpha_from_features(x)[:, None]
+        return ((1 - alpha) * self._cruise_action(x) + alpha * torch.tanh(self.actor(h))).clamp(-1, 1)
+
     def step(self, x, state):
         """Stateless recurrent step for ONNX export and explicit state management."""
         h = self.gru_a(self._embed(x, self.enc_a, self.map_a), state)
-        return self.actor(h).clamp(-1, 1), h
+        return self._mean(x, h).clamp(-1, 1), h
 
     def forward(self, x, state=None):
         """The deterministic action in [-1, 1]. This is what gets exported."""
         if not self.recurrent:
-            return self.actor(self._embed(x, self.enc_a, self.map_a)).clamp(-1, 1)
+            return self._mean(x, self._embed(x, self.enc_a, self.map_a)).clamp(-1, 1)
         if state is not None:
             return self.step(x, state)
         if self._state is None or self._state.shape[0] != x.shape[0] or self._state.device != x.device:
@@ -106,7 +129,7 @@ class Policy(nn.Module):
 
     def dist_step(self, x, h_a):
         h = self.gru_a(self._embed(x, self.enc_a, self.map_a), h_a)
-        mean = self.actor(h)
+        mean = self._mean(x, h)
         return torch.distributions.Normal(mean, self.log_std.clamp(-2.5, 0.0).exp().expand_as(mean), validate_args=False), h
 
     def value_step(self, x, h_c):
@@ -116,7 +139,7 @@ class Policy(nn.Module):
     def dist(self, x):
         if self.recurrent:
             return self.dist_step(x, self.init_state(x.shape[0], x.device, x.dtype))[0]
-        mean = self.actor(self._embed(x, self.enc_a, self.map_a))
+        mean = self._mean(x, self._embed(x, self.enc_a, self.map_a))
         return torch.distributions.Normal(mean, self.log_std.clamp(-2.5, 0.0).exp().expand_as(mean), validate_args=False)
 
     def value(self, x):
@@ -130,14 +153,16 @@ def save(policy, path, **meta):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         dict(state=policy.state_dict(), explore=policy.explore, frontier=policy.frontier, recurrent=getattr(policy, "recurrent", False),
-             hidden=getattr(policy, "hidden", 256), meta=meta),
+             hidden=getattr(policy, "hidden", 256), blend=policy.blend, meta=meta),
         path,
     )
 
 
 def load(path, device="cpu"):
     ck = torch.load(path, map_location=device, weights_only=True)
-    p = Policy(ck["explore"], hidden=ck.get("hidden", 256), recurrent=ck.get("recurrent", False), frontier=ck.get("frontier", False)).to(device)
+    # Checkpoints from before the blend drove on the network alone, and still do.
+    p = Policy(ck["explore"], hidden=ck.get("hidden", 256), recurrent=ck.get("recurrent", False), frontier=ck.get("frontier", False),
+               blend=ck.get("blend", False)).to(device)
     p.load_state_dict(ck["state"])
     return p.eval()
 
@@ -146,7 +171,7 @@ def _init_policy(init, task, recurrent, dev):
     if not init:
         return Policy(task == "explore", recurrent=recurrent, frontier=task == "frontier").to(dev)
     loaded = load(init, dev).train()
-    if (recurrent, task == "frontier", task == "explore") == (loaded.recurrent, loaded.frontier, loaded.explore):
+    if (recurrent, task == "frontier", task == "explore", task == "frontier") == (loaded.recurrent, loaded.frontier, loaded.explore, loaded.blend):
         return loaded
     # Warm-start a recurrent policy from a feedforward checkpoint's lidar encoders.
     pi = Policy(task == "explore", hidden=loaded.hidden, recurrent=recurrent, frontier=task == "frontier").to(dev)
@@ -163,8 +188,6 @@ def _init_policy(init, task, recurrent, dev):
 
 def _pursuit_teacher(features):
     """Reconstruct just the odometry compass vector for a forward-only driving demonstration."""
-    from .mapping import pursue
-
     prop = features[:, 2*N_BEAMS:]
     goal = prop[:, :2] * torch.expm1(2 * prop[:, 2:3])
     cmd = pursue(goal, vmax=0.43)
@@ -175,7 +198,8 @@ def _imitate_navigation(pi, teacher, env, updates):
     """Optional feedforward-to-GRU transfer on actual onboard observations.
 
     Sample a range of compass bearings on each scan, including turnarounds.
-    Teach steering over a turn, slowing for sharp turns and narrow passages.
+    Teach steering over a turn, slowing for sharp turns, narrow passages, slopes and rough ground.
+    Every sample asks for some caution, since the network has no say where the ground is easy.
     PPO then optimizes both encoders and the recurrent controller together.
     """
     dev = env.device
@@ -193,19 +217,39 @@ def _imitate_navigation(pi, teacher, env, updates):
         x = bank[torch.randint(len(bank), (batch,), device=dev)]
         angle = (torch.rand(batch, device=dev) * 2 - 1) * torch.pi
         angle[:batch // 2] *= 0.25
+        x = x.clone()
+        caution = 0.35 + 0.65 * torch.rand(batch, device=dev)
+        x[:, N_FEATURES + 1] = torch.maximum(x[:, N_FEATURES + 1], caution)
+        # Half of the samples also lean and bounce, as on a slope or over rocks. The teacher never saw that.
+        g, level = 2 * N_BEAMS + 4, x[:, 2 * N_BEAMS + 4 : 2 * N_BEAMS + 9].clone()
+        shaken = (torch.rand(batch, 1, device=dev) < 0.5).float()
+        lean = (torch.rand(batch, 2, device=dev) * 2 - 1) * torch.tensor([0.50, 0.40], device=dev) * shaken
+        x[:, g : g + 2] = torch.where(shaken > 0, 3 * lean, level[:, :2])
+        x[:, g + 2 : g + 4] += torch.randn(batch, 2, device=dev) * 0.35 * shaken
+        bounce = x[:, g + 2 : g + 4].norm(dim=1) * MAX_W
+        shaky = torch.maximum((lean.norm(dim=1) - 0.15) / 0.30, (bounce - 0.25) / 0.60).clamp(0, 1)
         state = pi.init_state(batch, dev)
         loss = 0.
         # Unroll beyond the two-second planning period. Propagate the
         # preceding command too, so the student learns to straighten out
-        # after a turn instead of seeing a fixed action history.
+        # after a turn instead of seeing a fixed action history. Now and then the goal
+        # jumps, or the preceding command is not what the teacher asked for. Otherwise the
+        # student learns to repeat itself, and steers past its waypoints.
         previous = x[:, N_FEATURES-4:N_FEATURES-2]
-        for _ in range(12):
+        for _ in range(16):
+            jump = torch.rand(batch, device=dev) < 0.12
+            angle = torch.where(jump, (torch.rand(batch, device=dev) * 2 - 1) * torch.pi, angle)
+            wrong = torch.rand(batch, 1, device=dev) < 0.25
+            previous = torch.where(wrong, torch.rand_like(previous) * 2 - 1, previous)
             obs = x.clone()
             obs[:, 2*N_BEAMS:2*N_BEAMS+2] = torch.stack((angle.cos(), angle.sin()), 1)
             obs[:, N_FEATURES-4:N_FEATURES-2] = previous
             with torch.no_grad():
-                target = steer(obs[:, :N_FEATURES])
-                cap = torch.minimum(1 - 0.5 * obs[:, N_FEATURES + 1], 0.86 - 0.35 * target[:, 1].abs())
+                flat = obs[:, :N_FEATURES].clone()
+                flat[:, g : g + 5] = level
+                target = steer(flat).clone()
+                target[:, 1] = target[:, 1] * (1 - 0.20 * shaky)  # the shield limits the rest
+                cap = torch.minimum(1 - 0.4 * obs[:, N_FEATURES + 1], 0.86 - 0.35 * target[:, 1].abs()) * (1 - 0.35 * shaky)
                 target[:, 0] = target[:, 0].clamp(-cap, cap)
             dist, state = pi.dist_step(obs, state)
             loss = loss + (dist.mean - target).square().mean()
@@ -413,7 +457,12 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
         kl = float(torch.stack(kls[-batches:]).mean())
         for g in opt.param_groups:
             change = 0.75 if kl > 1.6 * target_kl else 1.25 if kl < 0.6 * target_kl else 1.0
-            g["lr"] = min(max(g["lr"] * change, min(lr, 5e-5)), 1.5e-3)
+            if frontier:
+                # Only ever slow down from the rate that was asked for. A low KL used to raise it up to thirtyfold, and over
+                # 80 thousand steps the driver forgot how to steer at its waypoints.
+                g["lr"] = min(max(g["lr"] * change, 1e-5), lr)
+            else:
+                g["lr"] = min(max(g["lr"] * change, min(lr, 5e-5)), 1.5e-3)
         it += 1
         total += horizon * nenv
         if it % log_every == 0:

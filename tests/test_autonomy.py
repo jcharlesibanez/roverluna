@@ -303,3 +303,192 @@ def test_forward_only_teacher_uses_the_onboard_compass():
     obs[:, 2*N_BEAMS+2] = np.log1p(2.) / 2
     cmd = _pursuit_teacher(obs) * torch.tensor([MAX_V, MAX_W])
     assert torch.allclose(cmd, torch.tensor([[.43, 0.], [0., 1.], [0., -1.]]))
+
+
+def _reading(up=(0., 0., 1.), gyro=(0., 0., 0.), wheels=(0.3, 0.3), load=(0.1, 0.1), xy=(0., 0.), ranges=None):
+    from roverluna.sensors import SensorFrame
+
+    t = lambda v: torch.tensor([v], dtype=torch.float32)
+    u = t(up) / t(up).norm()
+    ranges = _flat_ranges() if ranges is None else ranges
+    return SensorFrame(ranges, u, t(gyro), t(wheels), t(load), t(0.8), t(290.), t(0.), t((*xy, 0.17)), t(0.))
+
+
+def _flat_ranges():
+    down = -beam_dirs()[:, 2]
+    height = ROVERLING.ride_height + float(MOUNT[2])
+    return torch.where(down > 0.02, height / down.clamp(min=0.02), MAX_RANGE).clamp(max=MAX_RANGE)[None]
+
+
+def _view(frame, goal=(3., 0.), caution=0., sketch=None):
+    from roverluna.sensors import frontier_features
+
+    sketch = torch.zeros(1, 3, 20, 20) if sketch is None else sketch
+    return frontier_features(frame, torch.tensor([goal]), torch.zeros(1, 2), beam_dirs(), MOUNT, sketch, True, caution)
+
+
+def test_slip_and_instability_come_from_onboard_sensors():
+    from roverluna.sensors import onboard_slip, proprio_instability
+
+    here = torch.zeros(1, 2)
+    calm = _reading(xy=(0.06, 0.))
+    assert onboard_slip(calm, here) == 0 and proprio_instability(calm) < 0.15
+    assert onboard_slip(_reading(wheels=(-0.3, 0.3)), here) > 0.9, "the wheels turn and the chassis does not"
+    assert onboard_slip(_reading(wheels=(0., 0.), load=(0.9, 0.9))) == 1, "a stall"
+    assert onboard_slip(_reading(), here) > 0.8, "wheels that spin without getting anywhere"
+    assert onboard_slip(_reading()) == 0, "without odometry that cannot be told"
+    for shaky in (_reading(gyro=(0.6, 0.3, 0.)), _reading(up=(0., 0.4, 0.9)), _reading(up=(-0.42, 0., 0.9)), _reading(up=(0.45, 0., 0.9)),
+                  _reading(up=(0.25, 0.1, 0.95), gyro=(0., 0., 1.1)), _reading(wheels=(-0.3, 0.3))):
+        assert proprio_instability(shaky) > 0.65
+    down, up = (proprio_instability(_reading(up=(x, 0., 0.95))) for x in (-0.25, 0.25))
+    assert down > up > 0
+    f = _reading()
+    assert onboard_slip(f.map(lambda t: t[0])).shape == ()
+
+
+def test_attention_gate_cruises_on_sidewalks_and_wakes_for_trouble():
+    from roverluna.sensors import N_BEAMS, alpha_from_features
+
+    for goal in ((3., 0.), (2.7, 1.2), (2.7, -1.2)):
+        assert alpha_from_features(_view(_reading(), goal)) <= 0.08
+    wall = torch.minimum(_flat_ranges(), torch.where(beam_dirs()[:, 0] > 0.7, 1.1 / beam_dirs()[:, 0].clamp(min=0.1), MAX_RANGE))
+    walls = torch.minimum(_flat_ranges(), 0.55 / beam_dirs()[:, 1].abs().clamp(min=0.02))
+    rough = torch.zeros(1, 3, 20, 20)
+    rough[:, 1, 5:10, 8:12] = 0.75
+    trouble = dict(rock=_view(_reading(ranges=wall)), portal=_view(_reading(ranges=walls)), rough=_view(_reading(), sketch=rough),
+                   caution=_view(_reading(), caution=0.9), turnaround=_view(_reading(), (-3., 0.5)), bounce=_view(_reading(gyro=(0.8, 0., 0.))),
+                   side_slope=_view(_reading(up=(0., 0.4, 0.9))), slip=_view(_reading(wheels=(-0.4, 0.4))))
+    got = {k: float(alpha_from_features(x)) for k, x in trouble.items()}
+    assert all(0.7 <= a <= 1 for a in got.values()), got
+    assert _view(_reading()).shape[1] == 1795 and N_BEAMS == 288
+
+
+def test_blended_policy_cruises_when_easy_and_learns_when_hard():
+    from roverluna.mapping import pursue
+    from roverluna.sensors import MAX_V, MAX_W, alpha_from_features
+
+    torch.manual_seed(0)
+    pi = Policy(frontier=True, recurrent=True)
+    torch.nn.init.normal_(pi.actor[-1].weight, std=0.5)
+    easy, hard = _view(_reading(), (3., 0.6)), _view(_reading(gyro=(1.2, 0., 0.)), (3., 0.6), 1.)
+    assert alpha_from_features(easy) < 0.1 and alpha_from_features(hard) > 0.7
+    cmd = pursue(torch.tensor([[3., 0.6]]), MAX_V) / torch.tensor([MAX_V, MAX_W])
+    act, h = pi.step(easy, pi.init_state(1))
+    assert torch.allclose(act, cmd, atol=0.1) and act[0, 0] > 0.7
+    assert h.abs().sum() > 0, "the memory stays warm while cruising"
+    grads = []
+    for x in (easy, hard):
+        pi.zero_grad()
+        dist, _ = pi.dist_step(x, pi.init_state(1))
+        dist.mean.square().sum().backward()
+        grads.append(float(pi.actor[-1].weight.grad.abs().sum()))
+    assert grads[1] > 1e-3 and grads[1] > 20 * grads[0]
+    hidden = pi.init_state(1)
+    raw = torch.tanh(pi.actor(pi.gru_a(pi._embed(hard, pi.enc_a, pi.map_a), hidden)))
+    assert torch.allclose(pi.step(hard, hidden)[0], raw, atol=0.02)
+
+
+def test_blended_onnx_matches_torch_over_easy_and_hard_ground(tmp_path):
+    import onnxruntime as ort
+    from roverluna.ppo import load, save
+    from roverluna.sensors import alpha_from_features
+
+    torch.manual_seed(1)
+    pi = Policy(frontier=True, recurrent=True)
+    torch.nn.init.normal_(pi.actor[-1].weight, std=0.5)
+    save(pi, tmp_path / "p.pt")
+    pi = load(tmp_path / "p.pt")
+    assert pi.blend
+    net = ort.InferenceSession(str(export_onnx(pi, tmp_path / "p.onnx")), providers=["CPUExecutionProvider"])
+    h, hn, alphas = pi.init_state(1), np.zeros((1, 256), np.float32), []
+    for k in range(32):
+        rough = (k // 4) % 2
+        frame = _reading(gyro=(1. * rough, 0., 0.2), up=(0.05, 0.35 * rough, 1.), wheels=(0.3, 0.3 + 0.01 * k))
+        x = _view(frame, (3., 0.1 * (k % 5)), rough * 0.9, torch.rand(1, 3, 20, 20) * rough)
+        alphas.append(float(alpha_from_features(x)))
+        with torch.no_grad():
+            a, h = pi.step(x, h)
+        an, hn = net.run(None, {"features": x.numpy(), "state": hn})
+        assert np.abs(a.numpy() - an).max() < 1e-5 and np.abs(h.numpy() - hn).max() < 1e-5
+    assert min(alphas) < 0.1 and max(alphas) > 0.8
+
+
+def test_checkpoints_from_before_the_blend_drive_as_they_did(tmp_path):
+    from roverluna.ppo import load, save
+
+    old = Policy(frontier=True, recurrent=True, blend=False)
+    save(old, tmp_path / "old.pt")
+    ck = torch.load(tmp_path / "old.pt", weights_only=True)
+    del ck["blend"]
+    torch.save(ck, tmp_path / "old.pt")
+    again, x = load(tmp_path / "old.pt"), _view(_reading())
+    assert not again.blend
+    assert torch.equal(again.step(x, again.init_state(1))[0], old.step(x, old.init_state(1))[0].clamp(-1, 1))
+
+
+def _shield(frame, cmd, speed=0., ticks=1):
+    s = SafetyShield((1,), beam_dirs(), MOUNT, 0.2)
+    s.speed[:] = speed
+    return [s(torch.tensor([cmd]), frame)[0][0] for _ in range(ticks)]
+
+
+def _tilted(deg_nose_up=0., deg_left_up=0., **kw):
+    """A level-looking scan over a slope: the ground is parallel to the wheels, so the ranges are those of flat ground."""
+    a, b = np.radians([deg_nose_up, deg_left_up])
+    return _reading(up=(np.sin(a), np.sin(b), np.cos(a) * np.cos(b)), **kw)
+
+
+def test_simulated_gravity_is_positive_with_the_nose_uphill():
+    assert read(plane(15))[1].gravity[0] > 0.2 and read(plane(-15))[1].gravity[0] < -0.2
+
+
+def test_shield_descends_slowly_and_brakes_gently():
+    drops = {deg: 0.4 - float(_shield(_tilted(deg), (0., 0.), 0.4)[0][0]) for deg in (0, -18)}
+    assert drops[0] == pytest.approx(0.25, abs=0.01) and 0.05 < drops[-18] < 0.09
+    top = [float(_shield(_tilted(-deg), (0.5, 0.), 0.5, 20)[-1][0]) for deg in (0, 14, 17, 20, 23)]
+    assert top[0] == pytest.approx(0.5) and all(a > b for a, b in zip(top, top[1:])) and top[-1] >= 0.16
+
+
+def test_shield_climbs_ramps_but_backs_down_from_walls():
+    assert float(_shield(_tilted(20), (0.5, 0.), 0.4, 20)[-1][0]) >= 0.4, "the way home must stay open"
+    assert float(_shield(_tilted(24), (0.5, 0.), 0.3, 20)[-1][0]) >= 0.15
+    rearing = _shield(_tilted(35), (0.5, 1.2), 0.2, 20)[-1]
+    assert float(rearing[0]) < 0 and float(rearing[1]) == 0
+
+
+def test_shield_turns_slowly_when_leaning_or_bouncing():
+    assert float(_shield(_tilted(), (0.3, 1.2))[0][1]) == pytest.approx(1.2)
+    for f in (_tilted(deg_left_up=25), _tilted(20, 15), _tilted(gyro=(1., 0., 0.))):
+        assert abs(float(_shield(f, (0.3, 1.2))[0][1])) < 0.75
+    assert float(_shield(_tilted(deg_left_up=20), (0.5, 0.), 0.2, 20)[-1][0]) < 0.28
+    # Gathering speed on level ground is no reason to remember a place as rough.
+    s = SafetyShield((1,), beam_dirs(), MOUNT, 0.2)
+    assert s(torch.tensor([[0.5, 0.]]), _tilted())[1] and not s.hindered
+    s(torch.tensor([[0.5, 0.]]), _tilted(deg_left_up=25))
+    assert s.hindered
+    # The turn away from a wall is held to the same limit.
+    s = SafetyShield((1,), beam_dirs(), MOUNT, 0.2)
+    s.escape[:] = 3.5
+    assert abs(float(s(torch.tensor([[0.3, 0.]]), _tilted(deg_left_up=28))[0][0, 1])) < 0.6
+
+
+def test_imitation_teaches_steering_that_outlasts_the_memory():
+    from roverluna.env import RoverlingEnv, make_maps
+    from roverluna.ppo import _imitate_navigation
+
+    torch.manual_seed(3)
+    maps, diff = make_maps(["surface"], 2, 5, 0.1, 0.3, n=320)
+    env = RoverlingEnv(maps, diff, 8, task="frontier", seed=2)
+    pi = Policy(frontier=True, recurrent=True).to(env.device)
+    _imitate_navigation(pi, None, env, 250)
+    x = _view(_reading(gyro=(0.7, 0.3, 0.)), caution=1.).to(env.device)
+    turns = {}
+    with torch.no_grad():
+        for bearing in (-1.2, 1.2):
+            h = pi.init_state(1, env.device)
+            # Settle into driving straight on, then the goal jumps to one side.
+            for k in range(40):
+                x[:, 576:578] = torch.tensor([1., 0.] if k < 30 else [np.cos(bearing), np.sin(bearing)])
+                a, h = pi.step(x, h)
+            turns[bearing] = float(torch.tanh(pi.actor(h))[0, 1])
+    assert turns[-1.2] < -0.3 and turns[1.2] > 0.3, turns

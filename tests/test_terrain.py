@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter, minimum_filter
 
 from roverluna.sites import mission_world, reachable
 from roverluna.terrain import RES, add_craters, add_rocks, bumps, cave_world, crater_shapes, slope_deg, surface_world
@@ -100,3 +100,43 @@ def test_hub_cave_has_one_way_in_and_four_ways_on(seed, size):
     assert (np.bincount(parts.ravel())[1:] > 2000).sum() == 5
     with pytest.raises(ValueError):
         mission_world("hub-cave", seed, 0.4, 64)
+
+
+def test_cave_course_puts_hard_ground_beside_easy_ground():
+    from scipy.ndimage import label
+
+    from roverluna.terrain import make_world
+
+    w = make_world("cave-course", seed=0, difficulty=0.6, n=480)
+    assert w.S.shape == w.F.shape == w.C.shape == w.hole.shape == (480, 480)
+    assert all(np.isfinite(z).all() for z in (w.S, w.F, w.C, w.spawn, w.goals, w.centerline))
+    assert label(w.hole > 0.5)[1] == 1, "one way in"
+    assert {name for name, *_ in w.marks} == {"The Portal", "The Pocket", "The Low Roof"}
+    c = w.centerline
+    steep = np.degrees(np.arctan(np.abs(np.gradient(c[:, 2], 0.5))))
+    assert 14 < steep.max() < 23
+    out = c[4, :2] - c[0, :2]
+    cave = reachable(w, c[0, :2] - 3 * out / np.hypot(*out))[1]
+    tube = (w.hole < 0.5) & (w.C - w.F > 0.5)
+    assert cave[tube].mean() > 0.65
+    # Every spur opens onto the loop, by the route planner's own limit on height change over 0.75 m.
+    floor = np.where(tube | (w.hole > 0.5), w.F, 1e3)
+    parts = label(maximum_filter(floor, 7) - minimum_filter(floor, 7) < 0.46, np.ones((3, 3)))[0] * tube
+    at = lambda x, y: set(np.unique(parts[int(y / RES) - 8 : int(y / RES) + 9, int(x / RES) - 8 : int(x / RES) + 9])) - {0}
+    for name, x, y in w.marks:
+        assert at(x, y) & at(*c[-1, :2]), name
+
+
+def test_policies_train_on_the_cave_course():
+    import torch
+
+    from roverluna.env import FRONTIER_KINDS, RoverlingEnv, make_maps
+
+    assert "cave-course" in FRONTIER_KINDS
+    maps, diff = make_maps(["cave-course"], 2, 5, 0.3, 0.8, n=480)
+    env = RoverlingEnv(maps, diff, 6, task="frontier", seed=2)
+    for k in range(8):
+        obs, r, _, info = env.step(torch.tensor([[0.8, 0.3]], device=env.device).repeat(6, 1))
+        assert obs.shape == (6, 1795) and torch.isfinite(obs).all() and torch.isfinite(r).all()
+    assert ((0 <= env.alpha_ema) & (env.alpha_ema <= 1)).all() and torch.equal(obs[:, 594], env.alpha_ema)
+    assert env.map.grid.friction.max() <= 1

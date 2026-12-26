@@ -336,3 +336,37 @@ def test_unreachable_route_has_no_artificial_compass_bearing():
     cost, h, _, _ = m.survey()
     path = m.descend(torch.full_like(cost, BIG), h, pos, 10)
     assert (path == m.cell(pos[:, :2])[:, None]).all()
+
+
+def test_sketch_grades_ground_from_smooth_to_rubble():
+    from roverluna.mapping import extract_local_sketch
+
+    m = LidarMap(1, 24., "cpu")
+    m.lo[:, 20:76, 20:76] = m.hi[:, 20:76, 20:76] = 0.
+    near = torch.ones(1, m.n, m.n, dtype=torch.bool)
+    pos, seen = torch.tensor([[12., 12., 0.17]]), {}
+    for cost in (1.5, 15., 30., 50., 59., 1e4):
+        survey = torch.full((1, m.n, m.n), cost), torch.zeros(1, m.n, m.n), near
+        x = extract_local_sketch(m, pos, torch.zeros(1), 0, survey=survey)
+        seen[cost] = x[0, 0].mean().item(), x[0, 1].mean().item()
+    easy, hard = zip(*seen.values())
+    assert list(easy) == sorted(easy, reverse=True) and list(hard) == sorted(hard)
+    assert easy[0] > 0.8 and hard[0] < 0.01 and easy[-1] == 0 and hard[-1] == 1
+    assert hard[3] > 0.7 and easy[3] > 0, "ground that costs 40 to 60 is hard, not invisible"
+
+
+def test_caution_rises_at_once_and_fades_slowly():
+    from roverluna.mapping import terrain_caution_alpha
+    from roverluna.sensors import SensorFrame
+
+    z = lambda *s: torch.zeros(2, *s)
+    calm = SensorFrame(z(288), torch.tensor([[0., 0., 1.]] * 2), z(3), z(2), z(2), z(), z(), z(), z(3), z())
+    cost = torch.ones(4, 32, 32)
+    cost[2:, 10, 14] = torch.tensor([26., 1e4])  # one metre along the second scout's path, on its easier level
+    path = torch.stack((torch.arange(10, 21), torch.full((11,), 10)), 1).expand(2, -1, -1)
+    alpha, ceiling = terrain_caution_alpha(calm, 1., cost, path, z())
+    assert alpha[0] == 0 and ceiling[0] == 1 and alpha[1] > 0.9 and ceiling[1] < 0.75
+    after, _ = terrain_caution_alpha(calm, 1., torch.ones_like(cost), path, alpha)
+    assert torch.allclose(after, 0.8 * alpha)
+    portal, slow = terrain_caution_alpha(calm, torch.tensor([0.5, 1.]), torch.ones_like(cost), path, z())
+    assert portal.tolist() == [1, 0] and slow.tolist() == [0.5, 1]

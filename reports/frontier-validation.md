@@ -1,5 +1,94 @@
 # Cave frontier autonomy validation
 
+Phase 2 is reported first. The Phase 1 report follows unchanged.
+
+# Phase 2: blended driving and anti-tipping
+
+**No Phase 2 driver passed the promotion gate, so none was published.** `policies/nav.pt` and `policies/nav.onnx` are unchanged. All three generations were rejected for bringing fewer scouts home than the installed driver.
+
+The safety layer, which protects every driver, did change. With it, the installed driver brought 35 of 48 scouts home over three runs of the gate worlds. In the last two Phase 1 runs of the same worlds it brought home 15 of 32.
+
+## Paired promotion results
+
+Each row covers 16 scouts on the same four worlds (seeds 990000 to 990003, 96 m, 420 s). The baseline is the installed driver under the new safety layer, measured again for each generation. Area, rate and score are means over the worlds. Tipped, mobile and returned count scouts.
+
+| Generation | Driver | Cave m² delivered | Cave m²/min | Score | Tipped | Mobile | Returned |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 0 | Baseline | 87.5 | 35.6 | 32.8 | 0 | 16 | 12 |
+| 0 | Blended GRU | 63.5 | 26.3 | 25.1 | 0 | 16 | 11 |
+| 1 | Baseline | 67.6 | 28.9 | 25.7 | 1 | 14 | 12 |
+| 1 | Blended GRU | 79.2 | 31.8 | 25.9 | 0 | 16 | 9 |
+| 2 | Baseline | 80.6 | 35.4 | 29.8 | 2 | 14 | 11 |
+| 2 | Blended GRU | 79.5 | 33.3 | 26.5 | 0 | 15 | 8 |
+
+Mean gains were -7.70, +0.22 and -3.36, with 0, 3 and 1 wins out of 4. The gate needs a gain above 0.25, at least 2 wins, and no loss of safety. The blended drivers tipped none of 48 scouts and the baseline tipped 3, but the blended drivers returned 28 of 48 against 35.
+
+The gate is noisy. The baseline is the same network on the same seeds each time, and its mean score ranged from 25.7 to 32.8. Differences of a few points mean little.
+
+## Independent 540-second checks
+
+Four scouts per run, difficulty 0.4. The hub runs with 60 m and 24 m radios. Phase 1 candidates on the old code are in the Phase 1 table below.
+
+| Driver | Code | Terrain | Radio m | Cave m² delivered | Local leader s | Notes received | Tipped | Docked |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Installed | old | cave | 60 | 100.4 | 0.0 | 18/18 | 0/4 | 2/4 |
+| Installed | old | deep-cave | 60 | 217.8 | 0.0 | 19/19 | 1/4 | 0/4 |
+| Installed | old | hub-cave | 60 | 122.1 | 104.2 | 18/18 | 1/4 | 2/4 |
+| Installed | old | hub-cave | 24 | 112.1 | 191.6 | 17/17 | 0/4 | 2/4 |
+| Installed | new | cave | 60 | 99.6 | 0.0 | 17/17 | 0/4 | 3/4 |
+| Installed | new | deep-cave | 60 | 213.7 | 0.0 | 17/17 | 1/4 | 2/4 |
+| Installed | new | hub-cave | 60 | 106.8 | 82.4 | 15/15 | 0/4 | 2/4 |
+| Installed | new | hub-cave | 24 | 124.9 | 155.6 | 16/16 | 0/4 | 2/4 |
+| Phase 1 gen 2 | new | cave | 60 | 83.4 | 0.0 | 21/21 | 0/4 | 2/4 |
+| Phase 1 gen 2 | new | deep-cave | 60 | 233.3 | 0.0 | 19/19 | 1/4 | 2/4 |
+| Phase 1 gen 2 | new | hub-cave | 60 | 36.8 | 9.6 | 10/10 | 1/4 | 2/4 |
+| Phase 1 gen 2 | new | hub-cave | 24 | 88.9 | 306.2 | 12/12 | 2/4 | 0/4 |
+| Phase 2 gen 0 | new | cave | 60 | 116.0 | 38.4 | 17/17 | 1/4 | 1/4 |
+| Phase 2 gen 0 | new | deep-cave | 60 | 207.8 | 0.0 | 17/17 | 0/4 | 1/4 |
+| Phase 2 gen 0 | new | hub-cave | 60 | 69.8 | 293.0 | 13/15 | 1/4 | 0/4 |
+| Phase 2 gen 0 | new | hub-cave | 24 | 92.2 | 198.6 | 13/13 | 1/4 | 0/4 |
+| Phase 2 gen 2 | new | cave | 60 | 91.1 | 0.0 | 17/17 | 1/4 | 0/4 |
+| Phase 2 gen 2 | new | deep-cave | 60 | 178.2 | 0.0 | 17/17 | 0/4 | 0/4 |
+| Phase 2 gen 2 | new | hub-cave | 60 | 113.9 | 145.8 | 16/16 | 0/4 | 1/4 |
+| Phase 2 gen 2 | new | hub-cave | 24 | 96.8 | 204.6 | 15/15 | 0/4 | 1/4 |
+
+Over the four runs, the installed driver went from 2 tips and 6 docked on the old code to 1 tip and 9 docked on the new. One run of each is too few to call that proven. Phase 2 generation 2 also tipped 1, but docked only 2 of 16. The target of no tips was not met. The Phase 1 report counts four tips on deep-cave 88102 for its last candidate. A rerun on the same code tipped one, so that seed also varies from run to run.
+
+## How often the network drives
+
+In the gate missions the attention value α averaged 0.90 to 0.92. It was above 0.5 for 90 to 93% of driving time, and below 0.1 for about 1%. In a cave there is nearly always a wall, slope or turn nearby, so the cruise controller hardly ever drives. The blend works as designed on flat ground, but these missions contain little of it.
+
+## What differs from the plan
+
+- **Slope sign.** `gravity[0]` is positive with the nose *uphill*. The plan and an old comment in `safety.py` had it reversed, so the old layer braked gently and ignored ledges on the way *down*. The new code uses the measured sign, and a test checks it.
+- **Rearing guard.** Four traced tip-overs all went over backwards on slopes of 30 degrees or more, mostly while turning. None was the forward tumble that the plan describes. The layer now backs a scout down from a climb that steep.
+- **Slip memory.** The map marked ground as slippery whenever the layer limited acceleration. It now does so only when the terrain caused the intervention.
+- **Learning rate.** The training loop could raise the learning rate to 1.5e-3 whatever rate was asked for. Over long frontier runs the driver forgot how to steer at its waypoints and circled them. Frontier training now never exceeds the requested rate. Older tasks are unchanged.
+- **Explorer settings** were not tuned, to keep the comparison about the driver.
+
+## Training
+
+Stage 1 used 1,000 imitation updates and 158,400 PPO steps at 5e-5 on 64 m maps. Six full-length runs were made. Two failed because of a fault in the new imitation lesson, two because of the learning rate, and the better of the last two was chosen on four development worlds that are not in the gate. Stage 2 ran three generations of 8 minutes on 96 m maps, each starting from the previous candidate, with a bank of up to 96 mined failures.
+
+The ONNX exports of generations 0 and 2 match PyTorch within 1.3e-6 over 32 steps, half with α below 0.1 and half above 0.8.
+
+## Ordinary navigation
+
+The new safety layer costs some speed. This is `compare` from `evaluate.py` with 384 roverlings per terrain for 90 seconds on unseen maps.
+
+| Terrain | Driver | Goals/min old | Goals/min new | Tipped old | Tipped new | Stuck old | Stuck new |
+|---|---|---:|---:|---:|---:|---:|---:|
+| surface | Learned | 2.29 | 2.18 | 1 | 0 | 0 | 0 |
+| surface | Classical | 1.44 | 1.44 | 0 | 0 | 3 | 3 |
+| cave | Learned | 3.15 | 3.03 | 3 | 4 | 7 | 2 |
+| cave | Classical | 2.1 | 2.14 | 3 | 3 | 1 | 2 |
+| lola | Learned | 2.19 | 2.07 | 1 | 3 | 1 | 1 |
+| lola | Classical | 1.41 | 1.39 | 1 | 0 | 4 | 2 |
+
+The [run data](frontier-validation.json) hold every mission under `phase2`.
+
+# Phase 1
+
 **No GRU passed the promotion gate.** The original `policies/nav.pt` and `policies/nav.onnx` are byte-for-byte unchanged. There is no newly installed explorer configuration. Each of the three trained candidates has a PyTorch checkpoint, ONNX export and explorer configuration in its local run directory.
 
 The last driver scored higher than its baseline on all four paired missions, with a mean gain of 5.616 points. It brought **13 of 16** scouts home compared with **7 of 16** for the baseline. It also tipped two scouts compared with one, left 14 mobile compared with 15, and delivered less cave floor on average (76.50 versus 88.64 m²). The extra tip and mobility loss each independently blocked publication.

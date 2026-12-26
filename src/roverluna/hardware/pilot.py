@@ -8,10 +8,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..mapping import BIG, RES, LidarMap, Navigator, choose_frontiers, extract_local_sketch
+from ..mapping import BIG, RES, LidarMap, Navigator, choose_frontiers, descend, extract_local_sketch, straight_path, terrain_caution_alpha
 from ..robots import ROVERLING
 from ..safety import SafetyShield
-from ..sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, beam_dirs, features, frontier_features
+from ..sensors import MAX_V, MAX_W, N_FEATURES, N_FRONTIER_FEATURES, beam_dirs, features, frontier_features, onboard_slip
+
+
+LIT = 0.08 * 1361  # W/m^2 on the brightest panel that counts as sunlit ground
 
 
 class _RecurrentONNX(torch.nn.Module):
@@ -68,12 +71,15 @@ class Pilot:
         self.offset = torch.zeros(2)
         self.time = 0.
         self.target = None
+        self.alpha_ema = torch.zeros(1)
+        self.prev_xy = None  # last odometry position, before the local grid moves
         self.ticks = 0
         state_in = next((i for i in self.net.get_inputs() if i.name == "state"), None)
         self.state_shape = tuple(int(d) if isinstance(d, int) else 1 for d in state_in.shape) if state_in is not None else None
         self.state = np.zeros(self.state_shape, dtype=np.float32) if self.state_shape is not None else None
 
     def reset_state(self):
+        self.alpha_ema, self.prev_xy = torch.zeros(1), None
         if self.state_shape is not None:
             self.state = np.zeros(self.state_shape, dtype=np.float32)
 
@@ -123,7 +129,11 @@ class Pilot:
         exploring = goal_xy is None
         scale = 1.
         if self.frontier:
+            slip = onboard_slip(f, self.prev_xy, self.robot.period)
+            self.prev_xy = f.position[:, :2].clone()
             self._center(f)
+            friction = torch.maximum(slip, 0.7 * self.shield.hindered.float())
+            self.map.mark_experience(torch.zeros(1, dtype=torch.long), f.position[:, :2], friction, (f.light > LIT).float())
         if exploring:
             if self.target is None or self.ticks % 10 == 0 or (self.target - f.position[:, :2]).norm() < 0.9:
                 self.target, found, _ = choose_frontiers(self.map, f.position[:, :2], torch.zeros(1), now_s=self.time)
@@ -143,7 +153,10 @@ class Pilot:
             compass = goal
         if self.frontier:
             sketch = extract_local_sketch(self.map, f.position, f.yaw, 0, exploring_mode=exploring, now_s=self.time)
-            x = frontier_features(f, compass, self.last, self.dirs, self.mount, sketch, exploring, 2 * (1 - scale))
+            path = descend(self.nav.V, self.map.cell(f.position[:, :2]), 6) if exploring else straight_path(self.map, f.position[:, :2], compass)
+            self.alpha_ema, ceiling = terrain_caution_alpha(f, scale, self.map.cost(now_s=self.time)[0], path, self.alpha_ema, slip)
+            scale = float(ceiling)
+            x = frontier_features(f, compass, self.last, self.dirs, self.mount, sketch, exploring, self.alpha_ema)
         else:
             x = torch.nan_to_num(features(f, goal, self.last, self.dirs, self.mount)).clamp(-5, 5)
         if self.state is not None:

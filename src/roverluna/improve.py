@@ -114,6 +114,8 @@ def eval_mission(policy, explorer, terrain, seed, difficulty, seconds, mine=Fals
     stalled &= np.linalg.norm(recent[:, :, :2] - recent[-1:, :, :2], axis=2).max(0) < .4
     mobile = ~m.lost & ~torch.as_tensor(stalled, device=m.dev) & (m.phase[0] == EXPLORE)
     motor_wh = float(data[:, :, 5].sum() / 3600)
+    drove = max(float(data[:, :, 4].sum()) * dt, dt)
+    share = lambda seconds: float(seconds.sum()) / drove if getattr(policy, "blend", False) else None
     distance = float(np.linalg.norm(np.diff(data[:, :, :2], axis=0), axis=2).sum())
     exploring = float(m.exploring_active_s.sum())
     returned = m.at_berth & ~m.lost & (m.phase[0] == EXPLORE)
@@ -132,6 +134,7 @@ def eval_mission(policy, explorer, terrain, seed, difficulty, seconds, mine=Fals
         "wh_per_m2": float(ratio(motor_wh, area) or 0.),
         "m2_per_m": float(ratio(area, distance) or 0.),
         "shield_share": float(m.sweeps.sum()) / max(active_ticks, 1.),
+        "mean_alpha": share(m.alpha_s), "rough_share": share(m.rough_s), "cruise_share": share(m.cruise_s),
         "local_leader_s": float(local_leader_ticks) * dt, "probing_s": float(probe_ticks) * dt,
         "local_leader_below_s": float(underground_leader_ticks) * dt,
         "handoffs_to_local_below": int(local_handoffs), "radio_m": m.design.radio_m,
@@ -218,6 +221,9 @@ def summarize(rows):
         "unproductive_pct": avg("unproductive_pct"),
         "shield_share": avg("shield_share"),
         "wh_per_m2": avg("wh_per_m2"),
+        "mean_alpha": avg("mean_alpha"),
+        "rough_share": avg("rough_share"),
+        "cruise_share": avg("cruise_share"),
         "composite": avg("composite"),
     }
 

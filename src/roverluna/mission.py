@@ -13,14 +13,14 @@ from .coordinator import CaveCoordinator, assignments, elect_leaders
 from .coverage import MissionObserver
 from .design import Design
 from .directives import DirectiveController, MissionDirectives, PolicyKnobs
-from .mapping import BIG, RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, extract_local_sketch, pursue, travel_cost
+from .mapping import BIG, RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, extract_local_sketch, pursue, terrain_caution_alpha, travel_cost
 from .network import network
 from .observations import FieldNotes
 from .physics import Sim, quat_rotate, yaw_of
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield, must_return
-from .sensors import MAX_V, MAX_W, Onboard, features, frontier_features, goal_vector
+from .sensors import MAX_V, MAX_W, Onboard, alpha_from_features, features, frontier_features, goal_vector, onboard_slip
 from .sites import mission_world  # noqa: F401
 from .terrain import World
 
@@ -147,7 +147,9 @@ class Mission:
         self.at_base_level, self.at_berth, self.driving, self.probing = (z(dtype=torch.bool) for _ in range(4))
         self.rally_xy, self.rally_level = z(2), z(dtype=torch.long)
         self.known_floor_cells, self.no_expand_s, self.exploring_active_s, self.stagnant_s = z(), z(), z(), z()
-        self.unuploaded_m2, self.block_s, self.caution_norm = z(), z(), z()
+        self.unuploaded_m2, self.block_s = z(), z()
+        self.alpha_ema, self.slip, self.prev_xy = z(), z(), None  # caution for the driver, and onboard wheel slip
+        self.alpha_s, self.rough_s, self.cruise_s = z(), z(), z()  # how long the network and the cruise controller drove
         self.portals = self.partition_mask = None
         self.open_frontiers = 0
         self.last_decision = -1
@@ -462,12 +464,13 @@ class Mission:
         self.no_expand_s[~self.mode_exploring] = 0
         scale, self.probing, _ = self.map.portal_caution(xy, level, self.goal, self.target_level, now,
                                                          self.portals, self.mode_exploring)
-        self.caution_norm = (1 - scale) * 2
         path = self.map.descend(self.V, self.h, f.position, 10)
+        self.alpha_ema, ceiling = terrain_caution_alpha(f, scale, self.cost, path, self.alpha_ema, self.slip)
+        self.alpha_ema = self.alpha_ema * (away & ~self.finished)
         self.way = adaptive_lookahead(path, self.cost[self.map.index(level)], self.explorer.lookahead_min,
                                       self.explorer.lookahead_max, self.probing)
         self.driving = away & ~self.relay & ~self.obj_hold & ~self.finished & ~(self.homing & self.at_berth) & (f.soc > 0.01)
-        return scale, survey
+        return ceiling, survey
 
     def _rover_cmd(self, pose, yaw):
         """Drive to the parking spot, then stay put with the wheels locked."""
@@ -514,11 +517,13 @@ class Mission:
         # Roverlings leave one at a time so they do not collide beside the rover.
         away = on & (self.explore_t.repeat_interleave(K) > self.launch_t)
         touched = torch.zeros_like(away)
+        self.slip = onboard_slip(f, self.prev_xy, dt)
+        self.prev_xy = f.position[:, :2]
         if exploring.any():
             if self.M == 1 and self.t % round(1 / dt) == 0:
                 self.notes.observe(self, f, away & ~(self.finished | self.charging | self.relay))
             self.map.update(f, self.onboard.dirs, self.onboard.mount[1], on & ~self.finished)
-            scale, survey = self._explore(f, on, away, dt)
+            ceiling, survey = self._explore(f, on, away, dt)
             offline = on & ~self.with_rover
             self.radio_loss += offline * dt
             self.outage = torch.where(offline, self.outage + dt, 0.0)
@@ -532,7 +537,11 @@ class Mission:
                                               self.partition_mask, self.mode_exploring, self.t * dt,
                                               survey=survey, boundary=self.portals.boundary)
                 x = frontier_features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1],
-                                      sketch, self.mode_exploring, self.caution_norm)
+                                      sketch, self.mode_exploring, self.alpha_ema)
+                alpha = alpha_from_features(x)
+                self.alpha_s += alpha * self.driving * dt
+                self.rough_s += (alpha > 0.5) * self.driving * dt
+                self.cruise_s += (alpha < 0.1) * self.driving * dt
             elif self.policy is not None:
                 x = features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[1])
             if self.policy is None:
@@ -547,7 +556,7 @@ class Mission:
                 else:
                     action = self.policy(torch.nan_to_num(x).clamp(-5, 5))
                 c = action * torch.tensor([MAX_V * self.speed_scale, MAX_W], device=self.dev)
-            vmax = self.design.max_speed * scale * self.speed_scale
+            vmax = self.design.max_speed * ceiling * self.speed_scale
             c[:, 0] = c[:, 0].clamp(-vmax, vmax)
             self.last_action = c / torch.tensor([MAX_V, MAX_W], device=self.dev)
             c, touched = self.shield(c, f)
@@ -589,9 +598,7 @@ class Mission:
         s.step(cmd)
         if exploring.any():
             # Record observed slip/shield friction and sunlit ground for team-shared routing.
-            w_offset = s.scene.specs[0].n_wheels
-            scout_slip = s.wheel_state[:, w_offset:, 1].abs().view(M, K, -1).mean(-1).flatten()
-            fric = torch.maximum((scout_slip - 0.35).clamp(0.0, 1.0), 0.7 * touched.float())
+            fric = torch.maximum(self.slip, 0.7 * self.shield.hindered.float())
             lit_now = (f.light > self.lit_threshold).float()
             self.map.mark_experience(f.position, self.driving, fric, lit_now)
         scout_soc = self.power.soc[:, 1:]

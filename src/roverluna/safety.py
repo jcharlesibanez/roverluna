@@ -5,12 +5,17 @@ It uses only onboard sensors, works on batches, and can always override the driv
   * always speed up gently
   * back out when the wheels turn but the roverling does not move
   * turn toward open ground when it has been holding the roverling still, so it never causes a deadlock
+  * keep a tilted or bouncing roverling from tipping: less speed, gentler braking, slower turns, and backing off a
+    slope so steep that it is rearing up
 
 Slowing down early matters more here than on Earth. In lunar gravity, a roverling at 0.5 m/s carries enough
-energy to flip itself over a rock, and braking or reversing hard with the nose up makes that worse. So
-the layer sheds speed before contact, and changes speed gently once the roverling is pitched up. Hard
-acceleration is just as bad: 1.25 m/s^2 is most of lunar gravity, enough to flip a roverling on a slope.
-(An earlier rule that slowed tilted roverlings was removed: in tests it caused more tip-overs than it stopped.)
+energy to flip itself over a rock, and braking hard on the way down a slope makes that worse: 1.25 m/s^2 is most
+of lunar gravity. So the layer sheds speed before contact and at the top of a descent, and then brakes gently.
+Straight climbs keep their speed, because a roverling that stalls on the ramp never gets home. (An earlier rule
+that slowed every tilted roverling was removed: in tests it caused more tip-overs than it stopped.)
+
+Traced tip-overs in caves mostly went over backwards: nose up at 30 degrees or more against a pit wall, often
+while turning. Nothing useful lies up such a wall, so the layer backs the roverling down before it goes over.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ STOP_AT, SLOW_AT = 0.42, 1.0  # m from the chassis centre
 HALF_WIDTH = 0.30
 ROCK_RISE, ROCK_SPEED = 0.11, 0.32  # m between scan rings, and m/s when touching a rock
 MAX_ACCEL, MAX_BRAKE = 0.3, 1.25  # m/s^2
+REAR_SLOW, REAR_BACK = 0.44, 0.54  # sine of the climb where forward speed starts to fade, and where to back down
 
 
 class SafetyShield:
@@ -42,11 +48,12 @@ class SafetyShield:
         self.speed = z()  # last speed sent
         self.interventions = z()
         self.blocked, self.ledge_detected = z().bool(), z().bool()
+        self.hindered = z().bool()  # the ground, and not only the limit on acceleration, changed the last command
         self.turn = torch.ones(*shape, device=device)
 
     def reset(self, idx):
         for t in (self.stuck_time, self.backoff, self.held, self.escape, self.speed, self.interventions,
-                  self.blocked, self.ledge_detected):
+                  self.blocked, self.ledge_detected, self.hindered):
             t[idx] = 0
         self.anchor[idx] = 1e6
 
@@ -92,16 +99,26 @@ class SafetyShield:
         sign = torch.where(v < 0, -1.0, 1.0)
         wall, ledge, rock = self.clearance(frame, sign)
         up = frame.gravity
-        # up_x < 0 means the nose points uphill.
-        pitched = (-up[..., 0] * sign) > 0.30
-        ledge = torch.where(pitched, 99.0, ledge)  # with the nose up, the beams cannot judge the ground ahead
+        # Sine of the climb in the direction of travel. up_x > 0 means the nose points uphill.
+        climb = up[..., 0] * sign
+        grade = (-climb).clamp(min=0)
+        uphill, downhill = climb > 0.28, grade > 0.22
+        roll, lean = up[..., 1].abs(), up[..., :2].norm(dim=-1)
+        bounce = frame.gyro[..., :2].norm(dim=-1)
+        ledge = torch.where(uphill, 99.0, ledge)  # with the nose up, the beams cannot judge the ground ahead
         self.ledge_detected = (ledge <= STOP_AT) & (v > 0)
         self.blocked = self.ledge_detected | ((wall <= STOP_AT) & (v > 0))
         d = torch.minimum(wall, ledge)
         room = ((d - STOP_AT) / (SLOW_AT - STOP_AT)).clamp(0, 1)
         vmax = torch.where(d < SLOW_AT, 0.08 * (d > STOP_AT) + 0.42 * room, torch.full_like(v, 1.0))
         vmax = torch.minimum(vmax, ROCK_SPEED + 0.5 * (rock - 0.55).clamp(min=0))
-        vmax = torch.where(pitched, vmax.clamp(min=0.15), vmax)
+        # Shed speed at the brow of a descent, and while leaning sideways or bouncing over rocks.
+        vmax = torch.minimum(vmax, (0.52 - 0.85 * (grade - 0.20).clamp(min=0)).clamp(min=0.16))
+        slow = lambda a, lo, mid, hi: 0.50 - 0.22 * ((a - lo) / (mid - lo)).clamp(0, 1) - 0.10 * ((a - mid) / (hi - mid)).clamp(0, 1)
+        steady = torch.minimum(slow(roll, 0.14, 0.24, 0.44), slow(bounce, 0.30, 0.45, 1.05))
+        vmax = torch.minimum(vmax, torch.where((roll > 0.14) | (bounce > 0.30), steady, torch.full_like(v, 1.0)))
+        vmax = torch.where(uphill, vmax.clamp(min=0.15), vmax)
+        vmax = vmax * (1 - (climb - REAR_SLOW) / (REAR_BACK - REAR_SLOW)).clamp(0, 1)
         safe_v = sign * torch.minimum(v.abs(), vmax)
 
         # Odometry says we have not left a small circle although the wheels are being driven.
@@ -131,14 +148,26 @@ class SafetyShield:
         self.held = torch.where(turning, torch.zeros_like(v), self.held)
         safe_v = torch.where(turning, torch.where(can_back & (self.escape > 3.0), -0.10, 0.0), safe_v)
         safe_w = torch.where(turning, 0.9 * self.turn, safe_w)
-        # Gentle speed changes: always when speeding up, and when braking with the nose up.
-        up_step, down_step = self.max_accel * self.dt, torch.where(pitched, self.max_accel, self.max_brake) * self.dt
+        # Rearing up: ease back down the way it came, without turning. So steep a slope looks like a ledge from above,
+        # so only a wall behind stops this.
+        rearing = climb > REAR_BACK
+        safe_v = torch.where(rearing, torch.where((sign > 0) & (back_wall > STOP_AT), -0.10, 0.0), safe_v)
+        safe_w = torch.where(rearing, 0.0, safe_w)
+        # Turning fast on a slope or over rocks trips the downhill wheels. This holds for every manoeuvre above too.
+        shaky = torch.maximum(((lean - 0.22) / 0.28).clamp(0, 1), ((bounce - 0.30) / 0.60).clamp(0, 1))
+        w_lim = 1.20 - 0.78 * shaky
+        damped = (shaky > 0) & (safe_w.abs() > w_lim + 0.08)
+        safe_w = torch.minimum(torch.maximum(safe_w, -w_lim), w_lim)
+        # Gentle speed changes: always when speeding up, and when braking on a slope, leaning or bouncing.
+        delicate = uphill | downhill | (bounce > 0.35) | (roll > 0.24)
+        up_step, down_step = self.max_accel * self.dt, torch.where(delicate, 1.25 * self.max_accel, self.max_brake) * self.dt
+        self.hindered = turning | backing | rearing | damped | ((safe_v - v).abs() > 0.02)
         ahead = self.speed >= 0
         lo = torch.where(ahead, self.speed - down_step, self.speed - up_step)
         hi = torch.where(ahead, self.speed + up_step, self.speed + down_step)
         safe_v = torch.minimum(torch.maximum(safe_v, lo), hi)
         self.speed = safe_v
-        changed = turning | ((safe_v - v).abs() > 0.02) | backing
+        changed = turning | ((safe_v - v).abs() > 0.02) | backing | rearing | damped
         self.interventions = self.interventions + changed
         return torch.stack([safe_v, safe_w], -1), changed
 
