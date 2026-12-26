@@ -1,4 +1,4 @@
-## psa: i heavily used ai to write this. but i think ik what im doing
+## psa: i heavily used ai to write the code. but i think ik what im doing
 
 # roverluna
 
