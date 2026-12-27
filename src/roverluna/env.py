@@ -98,6 +98,9 @@ class RoverlingEnv:
         self.has_shield = torch.arange(nenv, device=dev) < shielded * nenv
         self.steps, self.goal_idx, self.goals_hit = z(dtype=torch.long), z(dtype=torch.long), z(dtype=torch.long)
         self.last_action, self.pending, self.cmd = z(2), z(2), z(2)
+        self.prev_raw_action = z(2)  # what the driver last asked for, before any speed ceiling
+        # A mission slows its drivers down on rough ground and before narrow openings. Navigation practises that at random.
+        self.nav_ceiling, self.nav_ceiling_steps = torch.ones(nenv, device=dev), z(dtype=torch.long)
         self.goal, self.prev_dist, self.stuck_anchor, self.stuck_t = z(3), z(), z(2), z()
         self.delay, self.gain = z(dtype=torch.bool), z(2)
         self.carrot_mode = z(dtype=torch.bool)
@@ -185,6 +188,13 @@ class RoverlingEnv:
         self.start_reset(envs, maps, start, pose_override=pose_ov, goal_override=goal_ov, under_override=under_ov)
         return self.observe() if k == self.nenv else None
 
+    def _sample_nav_ceiling(self, envs):
+        """A new speed ceiling, as a share of full speed, and how many steps it holds: 5 to 13 seconds."""
+        k = len(envs)
+        capped = self._rand(k) < 0.55
+        self.nav_ceiling[envs] = torch.where(capped, 0.35 + 0.55 * self._rand(k), 1.0)
+        self.nav_ceiling_steps[envs] = torch.randint(25, 66, (k,), device=self.device, generator=self.gen)
+
     def start_reset(self, envs, maps, start, goal=None, pose_override=None, goal_override=None, under_override=None):
         k = len(envs)
         p = self.points[maps, start]
@@ -215,7 +225,7 @@ class RoverlingEnv:
             self.power.reset(envs, 0.15 + 0.85 * self._rand(k))
         self.onboard.reset(envs)
         self.shield.reset(envs)
-        for t in (self.steps, self.goals_hit, self.last_action, self.pending, self.cmd, self.stuck_t, self.prev_heading, self.last_shield_gap):
+        for t in (self.steps, self.goals_hit, self.last_action, self.prev_raw_action, self.pending, self.cmd, self.stuck_t, self.prev_heading, self.last_shield_gap):
             t[envs] = 0
         self.last_shield[envs] = False
         self.stuck_anchor[envs] = pose[:, :2]
@@ -224,6 +234,8 @@ class RoverlingEnv:
         self.gain[envs] = 1 + 0.5 * self.randomize * (self._rand(k, 2) - 0.5)
         self.carrot_mode[envs] = (self._rand(k) < self.waypoint_mix) if self.waypoint_mix > 0 else False
         self.goal_idx[envs] = start
+        if self.task == "nav":
+            self._sample_nav_ceiling(envs)
         if self.task == "frontier":
             self._reset_trail(envs, maps, pose, under, start, goal_override)
             return
@@ -424,7 +436,7 @@ class RoverlingEnv:
         self.prev_dist = dist
         close = ((self.target - pos[:, :2]).norm(dim=1) < 0.6) & (self.map.level(pos) == self.target_level)
         reached = ~exploring & close
-        r = -0.008 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
+        r = -0.008 - 0.03 * (action - self.prev_raw_action).square().sum(1) - e_coeff * elec_w
         r -= 1.8 * (tilt - 0.35).clamp(0, 0.6) + 0.15 * hard_bump + 0.05 * (self.sim.bump[:, 0] > 1.)
         r -= self._footing_cost(cmd, tilt, self.slip)
         requested = action[:, 0].abs() * MAX_V
@@ -455,8 +467,19 @@ class RoverlingEnv:
         want = torch.where(self.delay[:, None], self.pending, action) * self.gain
         self.pending = action
         cmd = want * torch.tensor([MAX_V, MAX_W], device=self.device)
-        if self.task == "frontier":
-            cmd[:, 0] = cmd[:, 0].clamp(-self.caution_vmax, self.caution_vmax)
+        # What the driver is told it last did: its own command under the ceiling and before the shield, as in a mission. The
+        # random delay and gain of the motors stay out of it, because no mission reports those either.
+        applied = action.clone()
+        if self.task == "nav":
+            self.nav_ceiling_steps -= 1
+            expired = torch.nonzero(self.nav_ceiling_steps <= 0)[:, 0]
+            if len(expired):
+                self._sample_nav_ceiling(expired)
+        if self.task != "explore":
+            # Only the speed is capped, never the turn rate, so the same steering turns tighter under a low ceiling.
+            vmax = self.caution_vmax if self.task == "frontier" else self.nav_ceiling * MAX_V
+            cmd[:, 0] = cmd[:, 0].clamp(-vmax, vmax)
+            applied[:, 0] = applied[:, 0].clamp(-vmax / MAX_V, vmax / MAX_V)
         if self.has_shield.any():
             safe, touched = self.shield(cmd, self.frame)
             self.last_shield = torch.where(self.has_shield, touched, False)
@@ -465,10 +488,13 @@ class RoverlingEnv:
         else:
             self.last_shield.zero_()
             self.last_shield_gap.zero_()
-        return self.drive(cmd, action)
+        return self.drive(cmd, action, applied)
 
-    def drive(self, cmd, action=None):
-        """Apply a speed command (m/s, rad/s) with acceleration limits, then score the step."""
+    def drive(self, cmd, action=None, applied=None):
+        """Apply a speed command (m/s, rad/s) with acceleration limits, then score the step.
+
+        `action` is what the driver asked for, and `applied` what it is told it did.
+        """
         s = self.sim
         action = action if action is not None else cmd / torch.tensor([MAX_V, MAX_W], device=self.device)
         lim = torch.tensor([0.25, 0.8], device=self.device)
@@ -509,7 +535,7 @@ class RoverlingEnv:
         if self.task == "frontier":
             r, reached, dist, extra = self._frontier_step(action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal)
         else:
-            r = -0.01 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
+            r = -0.01 - 0.03 * (action - self.prev_raw_action).square().sum(1) - e_coeff * elec_w
             r -= 1.5 * (tilt - 0.38).clamp(0, 0.6) + 0.12 * hard_bump + 0.04 * (s.bump[:, 0] > 1.0)
             r -= 0.02 * (cmd[:, 0] < -0.02)
             if self.shield_penalty > 0:
@@ -522,7 +548,9 @@ class RoverlingEnv:
             if self.task == "nav":
                 r += 1.6 * (self.prev_dist - dist).clamp(-0.3, 0.3) + 4.0 * reached
                 self.prev_dist = dist
-        self.last_action = action
+        # A ceiling that changes is not the driver's doing, so jerkiness is judged on what it asked for.
+        self.prev_raw_action = action
+        self.last_action = action if applied is None else applied
         terminated = tipped | out | stuck | broken | dead
         r -= (14.0 if self.task == "frontier" else 12.0) * tipped + 4.0 * out + 5.0 * stuck + 2.0 * dead
         self.goals_hit += reached

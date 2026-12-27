@@ -93,6 +93,20 @@ def test_promote_gate_blocks_safety_regression_and_accepts_clean_gain():
         promote_gate([dict(better[0], seed=1)], [dict(champ[0], seed=2)])
 
 
+def test_staying_out_of_the_cave_or_tipping_over_never_pays():
+    def run(cave, surface, returned, tipped=0.0, terrain="hub-cave"):
+        return composite_score(dict(terrain=terrain, delivered_cave_m2=cave, delivered_total_m2=cave + surface, returned_pct=returned, tipped_pct=tipped))
+
+    assert run(0, 450, 100) < run(30, 0, 50)
+    assert run(0, 450, 100) == 0
+    # From 15 m2 of cave on, the ground outside and the way home count in full, and wherever there is no cave to drive into.
+    full = 0.02 * 450 + 0.20 * 100
+    assert run(15, 450, 100) == pytest.approx(0.12 * 15 + full)
+    assert run(0, 450, 100, terrain="surface") == run(0, 450, 100, terrain="skylight-cave") == pytest.approx(full)
+    tips = [run(30, 100, 50, t) for t in (0, 25, 50)]
+    assert tips[0] > tips[1] > tips[2]
+
+
 def test_mining_captures_approach_before_cave_failures():
     from roverluna.improve import _extract_hard_cases
 

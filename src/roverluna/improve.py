@@ -40,10 +40,14 @@ def composite_score(metrics):
         return float(metrics.get(key) or 0.)
     cave = value("delivered_cave_m2")
     surface = max(0., value("delivered_total_m2") - cave)
-    return (0.12 * cave + 0.02 * surface + 0.35 * value("expansion_rate_m2_min")
-            + 0.20 * value("returned_pct") - 0.25 * value("stagnation_pct")
+    terrain = str(metrics.get("terrain", ""))
+    # A team that stays out of a cave it could drive into earns nothing for the ground outside or for being home early.
+    # Wheels cannot get into a skylight cave, so there the surface is the mission.
+    gate = min(1., cave / 15.) if "cave" in terrain and terrain != "skylight-cave" else 1.
+    return (0.12 * cave + 0.02 * gate * surface + 0.35 * value("expansion_rate_m2_min")
+            + 0.20 * gate * value("returned_pct") - 0.25 * value("stagnation_pct")
             - 0.40 * value("unproductive_pct") - 15.0 * value("shield_share")
-            - 400.0 * value("wh_per_m2"))
+            - 400.0 * value("wh_per_m2") - 0.35 * value("tipped_pct"))
 
 
 def mapped_area(maps, now_s):
@@ -321,15 +325,18 @@ def _perturb_explorer(base: ExplorerConfig, rng: np.random.Generator, scale=0.22
     return ExplorerConfig.from_dict(d)
 
 
-def tune_explorer(policy, base_explorer, specs, seconds, seed=0, trials=4, size=96, body=None):
-    """Search for improved multi-scout ExplorerConfig parameters on paired mining worlds."""
+def tune_explorer(checkpoint, base_explorer, specs, seconds, seed=0, trials=4, size=96, body=None, workers=1):
+    """Search for improved multi-scout ExplorerConfig parameters on paired mining worlds, `workers` missions at a time."""
     rng = np.random.default_rng(seed)
     eval_specs = specs[: min(len(specs), 3)]
     best_cfg = base_explorer
-    best_score = float(np.mean([eval_mission(policy, best_cfg, *sp, seconds, mine=False, size=size, body=body)[0]["composite"] for sp in eval_specs]))
+    def score(config):
+        return float(np.mean([m["composite"] for m, _ in eval_missions(checkpoint, config, eval_specs, seconds, workers, size=size, body=body)]))
+
+    best_score = score(best_cfg)
     for _ in range(trials):
         cand = _perturb_explorer(best_cfg, rng)
-        cand_score = float(np.mean([eval_mission(policy, cand, *sp, seconds, mine=False, size=size, body=body)[0]["composite"] for sp in eval_specs]))
+        cand_score = score(cand)
         if cand_score > best_score + 0.15:
             best_cfg, best_score = cand, cand_score
     return best_cfg, best_score
@@ -472,7 +479,7 @@ def improve(
 
         # 2. Fine-tune policy with fresh procedural maps + mined hard bank + mission realism.
         train_dir = gen_dir / "train"
-        cand_policy = ppo.train(
+        ppo.train(
             train_dir,
             kinds=list(kinds),
             task=task,
@@ -496,15 +503,14 @@ def improve(
             hard_share=0.35 if hard_bank else 0.0,
             body=b,
         )
-        cand_policy.eval()
         torch.cuda.empty_cache()  # the missions run in other processes
         cand_pt = train_dir / "policy.pt"
 
         # 3. Optionally tune ExplorerConfig for this candidate driver on mining worlds.
         if tune_explorer_trials > 0:
             cand_explorer, _ = tune_explorer(
-                cand_policy, champ_explorer, mine_specs, mission_seconds,
-                seed=gen + 101, trials=tune_explorer_trials, size=world_size, body=b,
+                cand_pt, champ_explorer, mine_specs, mission_seconds,
+                seed=gen + 101, trials=tune_explorer_trials, size=world_size, body=b, workers=workers,
             )
         else:
             cand_explorer = champ_explorer
