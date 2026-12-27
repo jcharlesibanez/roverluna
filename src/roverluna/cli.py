@@ -145,7 +145,7 @@ def train(a):
         a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init,
         start_level=a.level, shielded=a.shielded, recurrent=a.recurrent, imitate_updates=a.imitate_updates,
         waypoint_mix=a.waypoint_mix, shield_penalty=a.shield_penalty, energy_stress=a.energy_stress,
-        body=body, world_size=a.world_size,
+        body=body, world_size=a.world_size, residual=a.residual, max_steps=a.steps, lr=a.lr, batches=a.batches,
     )
     print(f"Saved {a.out}/policy.pt")
 
@@ -481,6 +481,10 @@ def build_parser():
     s.add_argument("--level", type=float, default=0.25, help="starting difficulty, 0 to 1")
     s.add_argument("--shielded", type=float, default=None, help="share of roverlings that train with the safety layer on")
     s.add_argument("--recurrent", action="store_true", default=None, help="use a recurrent GRU policy for temporal memory")
+    s.add_argument("--residual", action="store_true", help="keep the --init navigation policy frozen and train a GRU that corrects it (needs --task nav)")
+    s.add_argument("--steps", type=int, help="stop after this many environment steps, not after --minutes")
+    s.add_argument("--lr", type=float, default=5e-4, help="learning rate")
+    s.add_argument("--batches", type=int, default=6, help="minibatches per epoch")
     s.add_argument("--waypoint-mix", type=float, default=0.0, help="share of envs using moving lookahead carrots with persistent drift")
     s.add_argument("--shield-penalty", type=float, default=None, help="reward penalty for triggering safety shield overrides")
     s.add_argument("--energy-stress", action="store_true", help="randomize cold temperatures and lower SoC with stronger energy shaping")
@@ -496,7 +500,11 @@ def build_parser():
     s.add_argument("--mission-seconds", type=int, default=240, help="duration of each mining and gating mission")
     s.add_argument("--world-size", type=int, default=96, help="mission and training map size in metres")
     s.add_argument("--candidate-init", help="fine-tune this new base policy against the existing champion")
-    s.add_argument("--envs", type=int, default=24, help="parallel training environments")
+    s.add_argument("--task", choices=["frontier", "nav"], default="frontier", help="what candidates train on")
+    s.add_argument("--residual", action="store_true", help="train a GRU correction on top of the frozen navigation driver (needs --task nav)")
+    s.add_argument("--steps-per-gen", type=int, help="fine-tuning environment steps per generation, in place of --minutes-per-gen")
+    s.add_argument("--workers", type=int, default=1, help="mining and gating missions to run at the same time")
+    s.add_argument("--envs", type=int, help="parallel training environments (default 24 for frontier, 2048 for nav)")
     s.add_argument("--maps", type=int, default=48, help="fresh training maps per generation")
     s.add_argument("--terrain", nargs="+", choices=kinds)
     s.add_argument("--feedforward", action="store_true", help="keep a feedforward driver instead of upgrading to recurrent GRU")

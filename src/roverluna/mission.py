@@ -547,6 +547,7 @@ class Mission:
             if self.policy is None:
                 c = pursue(goal_vector(f, self.way), self.design.max_speed * self.speed_scale)
             else:
+                x = torch.nan_to_num(x).clamp(-5, 5)  # as in training
                 if getattr(self.policy, "recurrent", False):
                     # Keep recurrent memory local even when a study shares the weights.
                     if self.policy_state is None:
@@ -554,7 +555,7 @@ class Mission:
                     action, self.policy_state = self.policy.step(x, self.policy_state)
                     self.policy_state[~away | self.finished] = 0
                 else:
-                    action = self.policy(torch.nan_to_num(x).clamp(-5, 5))
+                    action = self.policy(x)
                 c = action * torch.tensor([MAX_V * self.speed_scale, MAX_W], device=self.dev)
             vmax = self.design.max_speed * ceiling * self.speed_scale
             c[:, 0] = c[:, 0].clamp(-vmax, vmax)

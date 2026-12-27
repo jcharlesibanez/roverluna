@@ -1,6 +1,71 @@
 # Cave frontier autonomy validation
 
-Phase 2 is reported first. The Phase 1 report follows unchanged.
+Phase 3 is reported first. The Phase 2 and Phase 1 reports follow unchanged.
+
+# Phase 3: residual GRU
+
+**The residual driver was not published.** Generation 0 passed the promotion gate, but failed it again on 16 new worlds and tipped more scouts in the stress missions. `policies/nav.pt` and `policies/nav.onnx` are unchanged.
+
+The driver is `(frozen_mlp(x) + 0.25 * tanh(gru(h))).clamp(-1, 1)`. The installed MLP stays frozen and a GRU corrects it from the 593 navigation features. It trains on the `nav` task, not `frontier`.
+
+## Paired missions
+
+Each row covers 64 scouts on 16 worlds (96 m, 420 s). Gate worlds use seeds 990000 to 990015 and new worlds 1010000 to 1010015. Area, rate, score and shield share are means. Tipped, mobile and returned count scouts.
+
+| Worlds | Driver | Cave m² delivered | Cave m²/min | Score | Shield share | Tipped | Mobile | Returned |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Gate | Installed MLP, run 1 | 80.5 | 33.0 | 26.2 | 0.37 | 4 | 57 | 35 |
+| Gate | Installed MLP, run 2 | 70.0 | 28.9 | 24.7 | 0.37 | 1 | 61 | 39 |
+| Gate | Residual generation 0 | 88.4 | 38.7 | 31.4 | 0.33 | 4 | 60 | 41 |
+| Gate | Residual generation 1 | 84.7 | 37.7 | 31.8 | 0.33 | 2 | 61 | 46 |
+| Gate | Residual generation 2 | 81.7 | 35.1 | 28.6 | 0.33 | 1 | 60 | 43 |
+| New | Installed MLP | 66.5 | 29.2 | 23.4 | 0.38 | 6 | 56 | 36 |
+| New | Residual generation 0 | 71.3 | 31.6 | 25.3 | 0.31 | 4 | 60 | 39 |
+
+| Candidate | Against | Mean gain | Wins | Gate | Reason |
+|---|---|---:|---:|---|---|
+| Generation 0 | installed, run 1 | +5.17 | 12/16 | passed |  |
+| Generation 1 | generation 0 | +0.43 | 7/16 | failed | paired consistency too weak (win_rate=0.44) |
+| Generation 2 | generation 0 | -2.75 | 5/16 | failed | composite gain -2.75 <= threshold 0.25; paired consistency too weak (win_rate=0.31) |
+| **Generation 0, new worlds** | installed | +1.88 | 8/16 | failed | paired consistency too weak (win_rate=0.50) |
+| Generation 0 | installed, run 2 | +6.70 | 14/16 | failed | tipped_pct regressed (1.6% -> 6.2%); mobile_pct regressed (95.3% -> 93.8%) |
+| Installed, run 2 | installed, run 1 | -1.53 | 6/16 | failed | composite gain -1.53 <= threshold 0.25; paired consistency too weak (win_rate=0.38) |
+| Installed, run 1 | installed, run 2 | +1.53 | 10/16 | failed | tipped_pct regressed (1.6% -> 6.2%); mobile_pct regressed (95.3% -> 89.1%); returned_pct regressed (60.9% -> 54.7%) |
+
+The first three rows are the improvement run. The others were run afterwards as checks. The installed driver tipped 4 scouts in one run of the gate worlds and 1 in the other, so the gate's 0.5-point tipping limit partly depends on which run is used. Generation 0 scored higher than the installed driver in all three paired comparisons and used the shield less. The gain on new worlds was too uneven to count as proven.
+
+## Independent 540-second checks
+
+Four scouts per run, difficulty 0.4, on the same seeds as Phase 2.
+
+| Driver | Terrain | Radio m | Cave m² delivered | Score | Tipped | Returned |
+|---|---|---:|---:|---:|---:|---:|
+| Installed | cave | 60 | 107.7 | 25.4 | 0/4 | 1/4 |
+| Installed | deep-cave | 60 | 188.4 | 37.2 | 1/4 | 1/4 |
+| Installed | hub-cave | 60 | 106.0 | 26.1 | 0/4 | 2/4 |
+| Installed | hub-cave | 24 | 128.4 | 28.9 | 0/4 | 1/4 |
+| Residual generation 0 | cave | 60 | 90.4 | 24.8 | 0/4 | 2/4 |
+| Residual generation 0 | deep-cave | 60 | 190.4 | 35.7 | 1/4 | 0/4 |
+| Residual generation 0 | hub-cave | 60 | 114.4 | 31.9 | 1/4 | 2/4 |
+| Residual generation 0 | hub-cave | 24 | 134.4 | 29.5 | 1/4 | 1/4 |
+
+## Ordinary navigation
+
+`compare` from `evaluate.py` with the shield on, 384 roverlings per terrain for 90 seconds.
+
+| Terrain | Goals/min installed | Goals/min residual | Tipped installed | Tipped residual | Stuck installed | Stuck residual | Shield installed | Shield residual |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| surface | 2.18 | 2.15 | 0 | 0 | 0 | 1 | 0.47 | 0.44 |
+| cave | 3.03 | 2.98 | 4 | 3 | 2 | 4 | 0.52 | 0.49 |
+| lola | 2.07 | 1.99 | 3 | 0 | 1 | 3 | 0.51 | 0.47 |
+
+## Training
+
+Stage 1 ran 12 million steps on 2,048 roverlings at a learning rate of 3e-4, in about 10 minutes. Each generation added 4 million steps at 1e-4 with mined failures. A first Stage 1 run learned to push past the ±1 command limit, where the correction has no effect, so residual training now penalises that. The ONNX exports of all three generations match PyTorch within 8.3e-07 over 200 driving steps.
+
+Two differences between training and missions may limit the result, though neither was tested. Missions cap speed with a caution ceiling most of the time, and `nav` training has no such cap. In missions the previous-action input is the capped command, while in training it is the raw one.
+
+The [run data](frontier-validation.json) hold every mission under `phase3`.
 
 # Phase 2: blended driving and anti-tipping
 

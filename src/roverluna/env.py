@@ -9,7 +9,7 @@ import warp as wp
 
 from . import field
 from .mapping import BIG, RES, TwoLevelMap, adaptive_lookahead, extract_local_sketch, terrain_caution_alpha, travel_cost
-from .physics import Sim, quat_rotate, w3
+from .physics import Sim, quat_rotate, w3, yaw_of
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield
@@ -18,6 +18,7 @@ from .sun import direction
 from .terrain import DATA, RES as TERRAIN_RES, make_world
 
 FRONTIER_KINDS = ("cave-course", "cave", "deep-cave", "hub-cave", "lola-cave", "cave-course")
+NAV_CAVE_KINDS = ("cave-course", "cave", "deep-cave", "hub-cave", "lola-cave", "surface")
 
 
 def available_terrain(kind, size):
@@ -232,6 +233,11 @@ class RoverlingEnv:
             if has_ov.any():
                 self.goal[envs] = torch.where(has_ov[:, None], goal_override, self.goal[envs])
                 self.prev_dist[envs] = (self.sim.pose()[0][envs, 0, :2] - self.goal[envs, :2]).norm(dim=1)
+                # Carry on from the safe point nearest to that goal and on its level, not from a random place on the map.
+                x, y = goal_override[:, 0].nan_to_num(), goal_override[:, 1].nan_to_num()
+                spot = torch.stack((x, y, self.sim.heights(maps, x, y, under)), 1)
+                gap = (self.points[maps] - spot[:, None]).norm(dim=2) + 1e3 * ~self.usable[maps]
+                self.goal_idx[envs] = torch.where(has_ov, gap.argmin(1), self.goal_idx[envs])
         if self.task == "explore":
             self.cover[envs] = False
             self.cover_count[envs] = 0
@@ -286,8 +292,9 @@ class RoverlingEnv:
             self.onboard.relocalize(envs)
         self.prev_dist[envs] = (self.sim.pose()[0][envs, 0, :2] - self.goal[envs, :2]).norm(dim=1)
 
-    def observe(self):
-        self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
+    def observe(self, read=True):
+        if read:
+            self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
         if self.task == "frontier":
             return self._frontier_observation()
         goal = self.goal[:, :2]
@@ -391,6 +398,13 @@ class RoverlingEnv:
         return frontier_features(f, self.way, self.last_action, self.onboard.dirs, self.onboard.mount[0],
                                  sketch, self.mode_exploring, self.alpha_ema)
 
+    def _footing_cost(self, cmd, tilt, slip):
+        """A wheel leaves the ground before the tilt is alarming, so charge for bouncing, for leaning sideways, for turning on
+        a slope and for slipping, all but the tilt as the onboard sensors measure them."""
+        bounce, roll = self.frame.gyro[:, :2].norm(dim=1), self.frame.gravity[:, 1].abs()
+        cost = 0.35 * (bounce - 0.25).clamp(0, 1.5) ** 2 + 0.85 * (roll - 0.22).clamp(0, 0.5)
+        return cost + 0.45 * cmd[:, 1].abs() / MAX_W * ((tilt - 0.20) / 0.30).clamp(0, 1) + 0.18 * (slip - 0.25).clamp(0, 1)
+
     def _frontier_step(self, action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal):
         before, self.prev_alpha = self.frame.position[:, :2], self.alpha_ema
         self.frame = self.onboard.read(self.power).map(lambda t: t[:, 0])
@@ -412,11 +426,7 @@ class RoverlingEnv:
         reached = ~exploring & close
         r = -0.008 - 0.03 * (action - self.last_action).square().sum(1) - e_coeff * elec_w
         r -= 1.8 * (tilt - 0.35).clamp(0, 0.6) + 0.15 * hard_bump + 0.05 * (self.sim.bump[:, 0] > 1.)
-        # A wheel leaves the ground before the tilt is alarming, so charge for bouncing, for leaning sideways, for
-        # turning on a slope and for slipping.
-        bounce, roll = self.frame.gyro[:, :2].norm(dim=1), self.frame.gravity[:, 1].abs()
-        r -= 0.35 * (bounce - 0.25).clamp(0, 1.5) ** 2 + 0.85 * (roll - 0.22).clamp(0, 0.5)
-        r -= 0.45 * cmd[:, 1].abs() / MAX_W * ((tilt - 0.20) / 0.30).clamp(0, 1) + 0.18 * (self.slip - 0.25).clamp(0, 1)
+        r -= self._footing_cost(cmd, tilt, self.slip)
         requested = action[:, 0].abs() * MAX_V
         r -= 0.12 * (requested - self.caution_vmax).clamp(min=0.) * (self.alpha_ema > 0.3)
         r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap + 0.08 * reversal.float()
@@ -495,7 +505,7 @@ class RoverlingEnv:
 
         elec_w = (s.motor_energy[:, 0] / s.control_dt + self.power.internal_loss_w[:, 0]).clamp(max=60)
         e_coeff = 0.0020 if self.energy_stress else 0.0008
-        extra = {}
+        extra, fresh = {}, False  # fresh: the sensors were already read after this step
         if self.task == "frontier":
             r, reached, dist, extra = self._frontier_step(action, cmd, elec_w, e_coeff, tilt, hard_bump, reversal)
         else:
@@ -505,6 +515,10 @@ class RoverlingEnv:
             if self.shield_penalty > 0:
                 r -= self.shield_penalty * self.last_shield.float() + 0.15 * self.last_shield_gap
                 r -= 0.08 * (reversal & ~reached).float()
+                # Mission-like training also learns to keep all four wheels down.
+                before = self.frame.position[:, :2]
+                self.frame, fresh = self.onboard.read(self.power).map(lambda t: t[:, 0]), True
+                r -= self._footing_cost(cmd, tilt, onboard_slip(self.frame, before, s.control_dt))
             if self.task == "nav":
                 r += 1.6 * (self.prev_dist - dist).clamp(-0.3, 0.3) + 4.0 * reached
                 self.prev_dist = dist
@@ -525,6 +539,9 @@ class RoverlingEnv:
             do_reloc = hit[~self.carrot_mode[hit]]
             if len(do_reloc):
                 self._next_goal(do_reloc, relocalize=True)
+                if fresh:
+                    self.frame.position[do_reloc] = self.onboard.est[do_reloc, 0]
+                    self.frame.yaw[do_reloc] = yaw_of(quat[do_reloc])
             if len(no_reloc):
                 self._next_goal(no_reloc, relocalize=False)
                 self.prev_heading[no_reloc] = 0.0
@@ -536,7 +553,7 @@ class RoverlingEnv:
             info["truncated"] &= ~exhausted
             done |= exhausted
         else:
-            obs = self.observe()
+            obs = self.observe(read=not fresh)
         if self.task == "explore":
             info["new_area"] = self._update_cover()
             r += 0.12 * info["new_area"].clamp(max=12)

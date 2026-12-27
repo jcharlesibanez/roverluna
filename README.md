@@ -220,6 +220,19 @@ the same option teaches forward-only pure pursuit from the onboard compass. Redu
 the two-level maps exceed device memory. The default training mix is all caves, a third of them compact obstacle courses (`cave-course`).
 The hub needs at least 96 m. Smaller maps substitute a deep cave, as do offline runs missing the LOLA file.
 
+A residual driver keeps an installed feedforward driver frozen and trains a small recurrent network to correct
+it by at most ±0.25 per command. It uses only the 593 navigation features, and trains on the fast `nav` task with
+thousands of roverlings at once:
+
+```bash
+roverluna train --task nav --residual --init policies/nav.pt --envs 2048 --batches 8 --steps 12000000 \
+  --shielded 1 --shield-penalty 0.08 --waypoint-mix 0.5 --energy-stress --out runs/residual
+roverluna improve --task nav --residual --candidate-init runs/residual/policy.pt --envs 2048 --workers 6 \
+  --gate-worlds 16 --world-size 96 --energy-stress --skip-explorer --out runs/residual-gate
+```
+
+`--workers` flies that many missions side by side.
+
 Improvement compares policies on identical held-out terrain seeds. It rewards passable square metres received
 by the rover, cave expansion per active minute and surface returns. It penalizes stagnation, unproductive
 motion, shield interventions and motor energy per square metre. The simulator's reachable-area percentages

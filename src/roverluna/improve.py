@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import shutil
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +13,7 @@ import torch
 
 from . import ppo
 from .hardware import export_onnx
-from .env import FRONTIER_KINDS, available_terrain
+from .env import FRONTIER_KINDS, NAV_CAVE_KINDS, available_terrain
 from .mapping import RES, ExplorerConfig
 from .mission import EXPLORE, Mission, mission_world, yaw_of
 from .movement import behavior, ratio
@@ -147,6 +149,37 @@ def eval_mission(policy, explorer, terrain, seed, difficulty, seconds, mine=Fals
     metrics["composite"] = composite_score(metrics)
     mined = _extract_hard_cases(mine_log, data, dt, terrain, seed, difficulty, world.size) if mine else []
     return metrics, mined
+
+
+def _eval_job(job):
+    checkpoint, explorer, spec, options = job
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    return eval_mission(ppo.load(checkpoint, device), explorer, *spec, **options)
+
+
+def eval_missions(checkpoint, explorer, specs, seconds, workers=1, done=None, **options):
+    """Run one mission per world in `specs`, several at a time in separate processes. Results are in the order of `specs`.
+
+    `done(index, metrics)` is called as each mission ends. The processes only live for this call, so that they do not hold
+    GPU memory while a policy trains.
+    """
+    jobs = [(str(checkpoint), explorer, spec, dict(options, seconds=seconds)) for spec in specs]
+    results = [None] * len(jobs)
+
+    def finish(i, result):
+        results[i] = result
+        if done:
+            done(i, result[0])
+
+    if min(workers, len(jobs)) <= 1:
+        for i, job in enumerate(jobs):
+            finish(i, _eval_job(job))
+        return results
+    with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = {pool.submit(_eval_job, job): i for i, job in enumerate(jobs)}
+        for future in as_completed(pending):
+            finish(pending[future], future.result())
+    return results
 
 
 def _extract_hard_cases(mine_log, data, dt, terrain, seed, difficulty, size):
@@ -346,9 +379,9 @@ def improve(
     mine_worlds=6,
     gate_worlds=9,
     mission_seconds=240,
-    envs=24,
+    envs=None,
     maps=48,
-    kinds=FRONTIER_KINDS,
+    kinds=None,
     recurrent=True,
     tune_explorer_trials=4,
     energy_stress=False,
@@ -358,14 +391,27 @@ def improve(
     world_size=96,
     candidate_init=None,
     body=None,
+    task="frontier",
+    residual=False,
+    workers=1,
 ):
-    """Run generational failure mining, fine-tuning, explorer tuning, and gated champion promotion."""
+    """Run generational failure mining, fine-tuning, explorer tuning, and gated champion promotion.
+
+    `task` is what candidates train on: "frontier" with a few mapped environments, or "nav" with thousands of fast ones.
+    With `residual`, candidates are the frozen navigation driver plus a GRU correction. `workers` missions run at a time.
+    """
     from .bodies import resolve_body
 
     b = resolve_body(body)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if task not in ("nav", "frontier") or (residual and task != "nav"):
+        raise ValueError("Improve trains on 'frontier' or 'nav', and a residual policy only on 'nav'")
+    nav = task == "nav"
+    kinds = kinds or (NAV_CAVE_KINDS if nav else FRONTIER_KINDS)
+    envs = envs or (2048 if nav else 24)
+    # Large nav batches give a steady gradient, so they can take bigger and more steps than two dozen frontier sorties.
+    schedule = dict(lr=1e-4, target_kl=0.008, batches=8, epochs=4) if nav else dict(lr=5e-5, target_kl=0.004, batches=1, epochs=2)
 
     champ_pt = out / "champion.pt"
     champ_onnx = out / "champion.onnx"
@@ -382,25 +428,29 @@ def improve(
         if init and Path(init).exists():
             _atomic_copy(Path(init), champ_pt)
         else:
-            ppo.save(ppo.Policy(frontier=True, recurrent=recurrent), champ_pt, bootstrap=True)
+            if residual:
+                raise ValueError("A residual run needs an initial navigation policy")
+            ppo.save(ppo.Policy(frontier=not nav, recurrent=recurrent), champ_pt, bootstrap=True)
         _atomic_json(champ_exp_path, champ_explorer.to_dict())
         export_onnx(ppo.load(champ_pt, "cpu"), champ_onnx)
 
     gate_specs = world_specs(GATE_BASE, gate_worlds)
-    champ_policy = ppo.load(champ_pt, device)
-    def evaluate_gate(policy, explorer, destination):
-        rows = []
-        for spec in gate_specs:
-            result, _ = eval_mission(policy, explorer, *spec, mission_seconds, size=world_size, body=b)
-            rows.append(result)
-            _atomic_json(destination, rows)
+    def evaluate_gate(checkpoint, explorer, destination):
+        rows = [None] * len(gate_specs)
+
+        def done(i, result):
+            rows[i] = result
+            _atomic_json(destination, [row for row in rows if row])
             print(f"{result['terrain']} seed {result['seed']}  {result['delivered_cave_m2']:.1f} m² delivered  "
                   f"{result['returned_pct']:.0f}% returned  score {result['composite']:.2f}", flush=True)
+
+        eval_missions(checkpoint, explorer, gate_specs, mission_seconds, workers, done, size=world_size, body=b)
         return rows
 
-    champ_gate_rows = evaluate_gate(champ_policy, champ_explorer, out / "baseline.json")
+    champ_gate_rows = evaluate_gate(champ_pt, champ_explorer, out / "baseline.json")
     print("Champion gate baseline:", json.dumps(summarize(champ_gate_rows)), flush=True)
 
+    train_from = candidate_init or champ_pt
     for gen in range(start_gen, start_gen + generations):
         gen_dir = out / f"gen-{gen:03d}"
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -409,8 +459,9 @@ def improve(
         # 1. Mine hard failure & friction cases on fresh mining worlds.
         mine_specs = world_specs(MINE_BASE + gen * 100, mine_worlds)
         fresh_cases, mining = [], []
-        for sp in mine_specs:
-            metrics, cases = eval_mission(champ_policy, champ_explorer, *sp, mission_seconds, mine=True, size=world_size, body=b)
+        # A residual candidate is mined for its own failures, as only its correction can learn from them.
+        miner = train_from if residual else champ_pt
+        for metrics, cases in eval_missions(miner, champ_explorer, mine_specs, mission_seconds, workers, mine=True, size=world_size, body=b):
             fresh_cases.extend(cases)
             mining.append(metrics)
         _atomic_json(gen_dir / "mining.json", mining)
@@ -424,7 +475,8 @@ def improve(
         cand_policy = ppo.train(
             train_dir,
             kinds=list(kinds),
-            task="frontier",
+            task=task,
+            residual=residual,
             world_size=world_size,
             minutes=minutes_per_gen,
             max_steps=max_steps_per_gen,
@@ -432,11 +484,11 @@ def improve(
             n_maps=maps,
             seed=gen,
             map_seed=TRAIN_BASE + gen * 1000,
-            init=candidate_init if candidate_init and gen == start_gen else champ_pt,
+            init=train_from,
             start_level=1.0 if candidate_init or gen > 0 else 0.5,
             shielded=1.0,
-            lr=5e-5, target_kl=0.004, batches=1, epochs=2,
-            recurrent=recurrent,
+            **schedule,
+            recurrent=recurrent or residual,
             waypoint_mix=0.5,
             shield_penalty=0.08,
             energy_stress=energy_stress,
@@ -445,6 +497,7 @@ def improve(
             body=b,
         )
         cand_policy.eval()
+        torch.cuda.empty_cache()  # the missions run in other processes
         cand_pt = train_dir / "policy.pt"
 
         # 3. Optionally tune ExplorerConfig for this candidate driver on mining worlds.
@@ -458,7 +511,7 @@ def improve(
         _atomic_json(gen_dir / "explorer.json", cand_explorer.to_dict())
 
         # 4. Evaluate on strictly held-out paired promotion gate.
-        cand_gate_rows = evaluate_gate(cand_policy, cand_explorer, gen_dir / "candidate.json")
+        cand_gate_rows = evaluate_gate(cand_pt, cand_explorer, gen_dir / "candidate.json")
         promoted, gate_summary = promote_gate(cand_gate_rows, champ_gate_rows, min_gain=min_gain)
         _atomic_json(gen_dir / "gate.json", {"summary": gate_summary, "candidate_rows": cand_gate_rows, "champion_rows": champ_gate_rows})
 
@@ -481,7 +534,6 @@ def improve(
             _atomic_copy(cand_pt, champ_pt)
             _atomic_json(champ_exp_path, cand_explorer.to_dict())
             export_onnx(ppo.load(champ_pt, "cpu"), champ_onnx)
-            champ_policy = ppo.load(champ_pt, device)
             champ_explorer = cand_explorer
             champ_gate_rows = cand_gate_rows
             if publish:
@@ -489,6 +541,8 @@ def improve(
                 _atomic_copy(champ_pt, pub / "nav.pt")
                 _atomic_copy(champ_onnx, pub / "nav.onnx")
                 _atomic_json(pub / "explorer.json", champ_explorer.to_dict())
+        # A rejected correction still knows more than none, so the next generation goes on from it.
+        train_from = cand_pt if residual and not promoted else champ_pt
 
     return ledger
 
@@ -504,7 +558,7 @@ def run(a):
         mission_seconds=a.mission_seconds,
         envs=a.envs,
         maps=a.maps,
-        kinds=a.terrain or FRONTIER_KINDS,
+        kinds=a.terrain,
         world_size=a.world_size,
         candidate_init=a.candidate_init,
         recurrent=not a.feedforward,
@@ -513,4 +567,8 @@ def run(a):
         min_gain=a.min_gain,
         publish=a.publish,
         body=getattr(a, "body", None),
+        task=a.task,
+        residual=a.residual,
+        workers=a.workers,
+        max_steps_per_gen=a.steps_per_gen,
     )
