@@ -9,7 +9,9 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+from . import blackbox
 from .bodies import body_from_dict
+from .diagnosis import Diagnosis
 from .film import boom, is_open, lamps_on, pick_shot
 from .mission import Mission, mission_world
 from .observations import Journal, inbox
@@ -21,8 +23,8 @@ from .sun import direction
 from .tape import Tape, fingerprint, load_tape
 
 HELP = [
-    "Drag  look around", "Scroll  zoom", "0  follow the rover", "1 to 4  follow a roverling", "A  automatic camera", "O  view from above",
-    "Space  pause", "Up / Down  speed", "N  new terrain", "M  hide messages", "H  hide this", "Esc  back",
+    "Drag  look around", "Scroll  zoom", "0  follow the rover", "1 to 4  follow a roverling", "A  automatic camera", "O  view from above", "D  diagnosis",
+    "Space  pause", ", and .  one step back, on", "Up / Down  speed", "N  new terrain", "M  hide messages", "H  hide this", "Esc  back",
 ]
 REPLAY_HELP = [h for h in HELP if h[0] != "N"][:-3] + ["M  hide messages", "Left / Right  skip 10 s", "H  hide this", "Esc  back"]
 RIDE_HELP = ["WASD  drive", "Drag  look around", "Scroll  zoom", "+ / -  speed of time", "Space  pause", "O  view from above", "Bksp  back to the start", "H  hide this", "Esc  back"]
@@ -56,25 +58,29 @@ class Show:
         self.n, self.coordinate, self.charge, self.sun_elevation, self.cave_only, self.directives = n_roverlings, coordinate, charge, sun_elevation, cave_only, directives
         self.speed, self.paused = speed, False
         self.focus, self.mode = 0, "auto"  # auto, follow, above or pit
-        self.wants_new = False
+        self.wants_new, self.nudge = False, 0
         self.az, self.el, self.dist = 0.5, 0.35, 1.0
         self.load(seed, site)
 
     def load(self, seed, site=None):
         self.seed = seed
         self.world, start = site or mission_world(self.terrain, seed, self.difficulty, self.size, body=self.body)
+        self.start, self.diagnosis = start, None
         self.sun = direction(np.degrees(start[2]) + 140, self.sun_elevation)
         self.mission = Mission([self.world], [start], self.policy, self.n, self.coordinate, self.sun, self.charge, seed, cave_only=self.cave_only, directives=self.directives, body=self.body)
         self.journal = Journal(self.world.name)
         self.scene = self.mission.sim.scene
         self.renderer, self.panel = Renderer(self.scene, self.world, body=self.body), None
         self.trails = deque(maxlen=400)
+        self.recorder = blackbox.Recorder(self.mission)
+        self.box = self.recorder.box
         self.mission.step()
+        self.recorder.add()
         self.now = self.before = self.mission.snapshot()
         self.seen, self.clock = self.mission.frontier_overlay(), self.now["t"]
         self.tape = Tape(self.world, dict(terrain=self.terrain, seed=seed, difficulty=self.difficulty, size=self.size, crew=self.n,
                                           sun_elevation=self.sun_elevation, body=self.body.to_dict()))
-        self.tape.notes = self.mission.notes.events
+        self.tape.notes, self.tape.box = self.mission.notes.events, self.box
         self.tape.add(self.now, self.seen)
         self._with_pit()
         self._reset_camera()
@@ -109,6 +115,12 @@ class Show:
 
     def advance(self, dt, budget=0.05):
         """Run the simulation for dt seconds of real time, but never spend more than budget seconds doing it."""
+        if self.nudge and not self.done:
+            self.paused = True
+            for _ in range(self.nudge):  # none when it is negative, since a mission that runs cannot go back
+                self._step()
+            self.clock = self.now["t"]
+        self.nudge = 0
         if self.paused or self.done:
             return
         self.clock += dt * self.speed
@@ -117,17 +129,22 @@ class Show:
             if time.perf_counter() - t0 > budget:
                 self.clock = self.now["t"]  # The computer cannot keep up, so slow down and stay smooth.
                 break
-            self.mission.step()
-            self.journal.update([self.mission])
-            self.before, self.now = self.now, self.mission.snapshot()
-            if self.mission.t % 5 == 0:
-                self.trails.append(self.now["pos"][:, :2])
-            if self.mission.t % 10 == 0:
-                self.seen = self.mission.frontier_overlay()
-            self.tape.add(self.now, self.seen)
+            self._step()
             if self.done:
                 self.clock = self.now["t"]
                 break
+
+    def _step(self):
+        """One control step of the mission, recorded."""
+        self.mission.step()
+        self.recorder.add()
+        self.journal.update([self.mission])
+        self.before, self.now = self.now, self.mission.snapshot()
+        if self.mission.t % 5 == 0:
+            self.trails.append(self.now["pos"][:, :2])
+        if self.mission.t % 10 == 0:
+            self.seen = self.mission.frontier_overlay()
+        self.tape.add(self.now, self.seen)
 
     def follow(self, robot):
         self.mode, self.focus = "follow", robot
@@ -179,6 +196,12 @@ class Show:
         trails = np.array(self.trails) if self.trails else np.zeros((0, self.n + 1, 2))
         return self.panel.draw(self.now, self.seen, trails, self.focus)
 
+    def draw_diagnosis(self, width, height):
+        """The real cave, what each roverling believes, and what it is doing about it."""
+        if self.diagnosis is None:
+            self.diagnosis = Diagnosis(self.world, self.start, self.n)
+        return self.diagnosis.draw(self, width, height)
+
     def caption(self):
         who = names(self.n)[self.focus]
         if self.mode == "above":
@@ -206,6 +229,8 @@ class Show:
             self.speed = SPEEDS[min(i + 1, len(SPEEDS) - 1)]
         elif name in ("down", "-"):
             self.speed = SPEEDS[max(i - 1, 0)]
+        elif name in (",", "."):
+            self.nudge += 1 if name == "." else -1
         elif name == "n":
             self.wants_new = True
         else:
@@ -220,17 +245,19 @@ class Replay(Show):
 
     def __init__(self, folder):
         self.info, self.rows, self.maps = load_tape(folder)
+        self.box = blackbox.load(folder)
         i = self.info
         self.body = body_from_dict(i["body"])
         self.terrain, self.difficulty, self.size, self.n, self.seed = i["terrain"], i["difficulty"], i["size"], i["crew"], i["seed"]
         self.world, start = mission_world(self.terrain, self.seed, self.difficulty, self.size, body=self.body)
+        self.start, self.diagnosis = start, None
         if fingerprint(self.world) != i["fingerprint"]:
             raise ValueError("This run was recorded on terrain that the generator no longer makes.")
         self.sun = direction(np.degrees(start[2]) + 140, i["sun_elevation"])
         self.scene = build_scene(True, self.n, gravity=self.body.gravity_m_s2)
         self.renderer, self.panel, self.tape = Renderer(self.scene, self.world, body=self.body), None, None
         self.journal = None
-        self.speed, self.paused, self.wants_new = 4, False, False
+        self.speed, self.paused, self.wants_new, self.nudge = 4, False, False, 0
         self.focus, self.mode = 0, "auto"
         self.az, self.el, self.dist = 0.5, 0.35, 1.0
         self.times = np.array([r["t"] for r in self.rows])
@@ -258,6 +285,11 @@ class Replay(Show):
         self.trails = [r["pos"][:, :2] for r in self.rows[max(k - 2000, 0) : k + 1 : 5]]
 
     def advance(self, dt, budget=0.05):
+        if self.nudge:
+            self.paused = True
+            k = int(np.searchsorted(self.times, self.clock)) + self.nudge
+            self.nudge = 0
+            self.seek(self.times[min(max(k, 0), len(self.times) - 1)])
         if not self.paused and not self.done:
             self.seek(self.clock + dt * self.speed)
 

@@ -283,6 +283,7 @@ class Screen:
     """One page of the window. state() says what draw() depends on, so that it is only drawn again when that changes."""
 
     panel = False
+    diagnosing = False  # whether the diagnosis view takes the right half of the window
 
     def __init__(self, app):
         self.app = app
@@ -294,6 +295,7 @@ class Screen:
     def key(self, name): ...
     def click(self, hit): ...
     def hover(self, hit): ...
+    def hover_side(self, spot): ...
     def drag(self, dx, dy): ...
     def scroll(self, dy): ...
     def close(self): ...
@@ -544,6 +546,7 @@ class Spectate(Screen):
         self.chat = True  # whether to show messages
         self.job = app.background(make, gpu=True)
         self.fresh = False  # whether the job is new terrain for the show there is
+        self.over = None  # where the mouse is in the side panel
 
     @property
     def panel(self):
@@ -578,14 +581,20 @@ class Spectate(Screen):
         self.last = self.show.view(size, dt)
         return self.last
 
-    def side(self, height):
-        return None if self.job else self.show.draw_panel(height)
+    def side(self, width, height):
+        if self.job:
+            return None
+        if not self.diagnosing:
+            return self.show.draw_panel(height)
+        if self.show.diagnosis is not None:
+            self.show.diagnosis.mouse = self.over
+        return self.show.draw_diagnosis(width, height)
 
     def state(self):
         s = self.show
         if s is None or self.job or self.error:
             return self.error, int(time.time() * 3) % 4
-        return s.caption(), self.help, self.chat and [(e["text"], ok) for e, ok in s.messages], s.done, round(s.clock) if hasattr(s, "rows") else None
+        return s.caption(), self.diagnosing, self.help, self.chat and [(e["text"], ok) for e, ok in s.messages], s.done, round(s.clock) if hasattr(s, "rows") else None
 
     def draw(self, ink):
         s = self.show
@@ -595,10 +604,10 @@ class Spectate(Screen):
             return ink.note(("Making new terrain" if self.fresh else self.doing) + "." * (int(time.time() * 3) % 4))
         from .watch import overlay
 
-        wide = ink.w - PANEL * ink.h * self.panel
+        wide = self.app.edge() / ink.s
         ink.img.paste(overlay(s, int(wide * ink.s), ink.img.height, ink.s, self.help), (0, 0))
         if self.chat and s.messages:
-            self._messages(ink, s.messages, ink.h - (90 if hasattr(s, "rows") else 50))
+            self._messages(ink, s.messages, ink.h - (90 if hasattr(s, "rows") else 50), min(740, wide - 28))
         if hasattr(s, "rows"):
             ink.box(24, ink.h - 62, wide - 48, 8, (90, 90, 100, 220), round_=4)
             ink.box(24, ink.h - 62, max((wide - 48) * s.clock / s.length, 8), 8, (*RED, 255), round_=4)
@@ -611,40 +620,56 @@ class Spectate(Screen):
             ink.box(wide / 2 - 110, 412, 220, 44, (*RED, 255), hit="again")
             ink.text(wide / 2, 434, "Choose another cave", 18, anchor="mm")
 
-    def _messages(self, ink, messages, bottom):
+    def _messages(self, ink, messages, bottom, wide):
         """What the roverlings wrote, and whether it has reached the rover yet."""
         from .panel import COLORS
 
         top = bottom - 42 - 25 * len(messages)
-        ink.box(14, top, 740, bottom - top, (*NIGHT, 190))
+        ink.box(14, top, wide, bottom - top, (*NIGHT, 190))
         ink.text(28, top + 9, "Messages from the team", 14, SOFT)
         for i, (e, received) in enumerate(messages):
             y = top + 33 + 25 * i
             ink.text(28, y, clock(e["time_s"]), 14, SOFT)
             ink.text(70, y, f"Roverling {e['scout']}", 14, COLORS[e["scout"] - 1] if received else SOFT)
-            ink.text(158, y, e["text"], 14, INK if received else SOFT)
-            ink.text(740, y, "Received" if received else "Waiting for radio", 13, (120, 210, 130) if received else (235, 170, 80), "ra")
+            words, room = e["text"], (wide - 158 - (68 if received else 118)) * ink.s
+            font = ImageFont.load_default(14 * ink.s)
+            while words and font.getlength(words) > room:
+                words = words[:-2].rstrip(". …") + "…" if len(words) > 2 else ""
+            ink.text(158, y, words, 14, INK if received else SOFT)
+            ink.text(wide, y, "Received" if received else "Waiting for radio", 13, (120, 210, 130) if received else (235, 170, 80), "ra")
 
     def key(self, name):
         if name == "h":
             self.help = not self.help
         elif name == "m":
             self.chat = not self.chat
+        elif name == "d" and self.panel:
+            self.diagnosing = not self.diagnosing
         elif self.show and not self.job:
             if name == "enter" and self.show.done and self.show.tape is not None:
                 self.app.back()
             else:
-                self.show.key(name)
+                known = self.show.key(name)
+                if known and name.isdigit() and self.diagnosing and self.show.diagnosis is not None:
+                    self.show.diagnosis.scout = int(name) or None
+
+    def hover_side(self, spot):
+        self.over = spot
 
     def click(self, hit):
         if hit == "again":
             self.app.back()
         elif hit == "seek":
-            wide = self.app.size[0] / self.app.size[1] * UI - PANEL * UI
+            wide = self.app.edge() / self.app.size[1] * UI
             self.show.seek(self.show.length * (self.app.mouse[0] / self.app.size[1] * UI - 24) / (wide - 48))
 
-    def click_side(self, y):
-        """y is the height in the panel, in its pixels."""
+    def click_side(self, x, y):
+        """x and y are pixels in the panel."""
+        if self.diagnosing:
+            scout = self.show.diagnosis.click(x, y) if self.show.diagnosis is not None else False
+            if scout:
+                self.show.follow(scout)
+            return
         row = self.show.panel.row_at(y) if self.show.panel else None
         if row is not None:
             self.show.follow(row)
@@ -656,7 +681,9 @@ class Spectate(Screen):
             s.el = float(np.clip(s.el + dy * 0.005, -0.1, 1.5))
 
     def scroll(self, dy):
-        if self.show:
+        if self.diagnosing and self.over is not None and self.show.diagnosis is not None:
+            self.show.diagnosis.scroll(dy)
+        elif self.show:
             self.show.dist = float(np.clip(self.show.dist * 0.9**dy, 0.35, 6.0))
 
     def save(self):
@@ -742,7 +769,7 @@ class App:
     def edge(self):
         """Where the 3D view ends and the side panel begins."""
         w, h = self.size
-        return w - int(min(PANEL * h, w / 2)) * bool(self.screen.panel)
+        return w - int(min(max(w / 2, 0.85 * h), 0.7 * w) if self.screen.diagnosing else min(PANEL * h, w / 2)) * bool(self.screen.panel)
 
     def point(self, x, y):
         self.mouse = (x, y)
@@ -751,6 +778,7 @@ class App:
             self.dragging = (x, y)
         elif self.ink:
             self.screen.hover(self.ink.at(x, y))
+            self.screen.hover_side((x - self.edge(), y) if x >= self.edge() else None)
 
     def button(self, down):
         self.dragging = None
@@ -763,7 +791,7 @@ class App:
         elif x < self.edge():
             self.dragging = (x, y)
         else:
-            self.screen.click_side(y)
+            self.screen.click_side(x - self.edge(), y)
             self.side_t = 0.0
 
     # -- one frame
@@ -782,8 +810,8 @@ class App:
                 view = screen.picture((max(int(w * shrink), 8), max(int(h * shrink), 8)), dt)
                 if view is not None:
                     self._adapt(1000 * (time.perf_counter() - t))
-                if screen.panel and now - self.side_t > 0.12:
-                    side, self.side_t = screen.side(h), now
+                if screen.panel and now - self.side_t > (0.2 if screen.diagnosing else 0.12):
+                    side, self.side_t = screen.side(self.size[0] - w, h), now
             finally:
                 self.gpu.release()
         look = (screen, self.size, screen.state())

@@ -27,6 +27,17 @@ roverluna
 3. **Past experiments.** Every run longer than 20 simulated seconds is recorded under `runs/experiments/` when you leave it.
    Open one to watch it again with a free camera. Left and Right skip 10 seconds, and a click on the bar jumps.
 
+**Diagnosis.** Press D while you watch a run, live or recorded, to see why the roverlings do what they do. The 3D view moves to the
+left half. The right half shows the real cave with what has truly been scanned, and the map that each roverling believes. Click a
+roverling, or press its number, for its map beside the real cave around it: lidar hits, route, waypoint and target are drawn on both,
+so a waypoint that lies inside rock shows up at once. Point at a cell of its map to read why it counts as a wall, and scroll to zoom.
+Below are graphs of the last two minutes and every value the roverling worked with. The comma and full stop keys pause and move one
+step of 0.2 seconds back or on (a live run can only go on).
+
+Every step is kept with the recording, in `steps.npz`. That takes about 1.5 MB for each simulated minute with four roverlings. The
+real cave and the true positions come from the simulator. The roverlings never get them, and recording does not change how they
+drive. Runs recorded before this existed show only the real cave and who mapped what.
+
 The world is only stored as its number and settings, so a change to the terrain generator makes older recordings unplayable.
 
 The older text interface is still there for machines without a desktop: `roverluna --terminal`. It also has the body designer

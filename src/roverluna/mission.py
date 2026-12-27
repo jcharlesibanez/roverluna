@@ -154,6 +154,7 @@ class Mission:
         self.t = 0
         self.notes = FieldNotes()
         self.record = Record() if record else None
+        self.trace = None  # a dict here collects what each step worked with, for blackbox.py. It never changes a decision.
         self.coordinator = CaveCoordinator(B)
         self.aims = self.coordinator.aims
         self.leader_of = torch.full((B,), -1, device=dev, dtype=torch.long)
@@ -395,6 +396,8 @@ class Mission:
         still = valid[at, cell[:, 1], cell[:, 0]]
         d = (pos - self.target).norm(dim=1)
         keep = self.has_target & still & (d > 1.0) & (self.idle_t < 12) & found & ~obj_override
+        if self.trace is not None:
+            self.trace.update(near=near, why=self._why(keep, at, cell, near, all_peer_claims, d, found, obj_override, now_s))
         self.coordinator.regroup(self, pos, sc_lv, ~(lost | obj_override), found)
         self.backtracking_rally &= ~(self.homing | self.lost | obj_override)
         self.target = torch.where(obj_override[:, None], obj_xy, torch.where(keep[:, None], self.target, target))
@@ -430,6 +433,16 @@ class Mission:
         # waypoints in unsurveyed territory may use optimistic transit.
         routes = torch.where(obj_override.repeat_interleave(2)[:, None, None], self.map.optimistic(cost, near), cost)
         self.V, self.h, self.cost = travel_cost(routes, seeds & (routes < BIG), heights=h), h, cost
+
+    def _why(self, keep, at, cell, near, claims, d, found, ordered, now_s):
+        """Why each scout's target is replaced now, as an index into blackbox.WHY. Only for people watching."""
+        k = at, cell[:, 1], cell[:, 0]
+        why = torch.full_like(at, 9)
+        # The last reason that holds wins, so the most telling one comes last.
+        for code, holds in ((6, self.idle_t >= 12), (5, d <= 1.0), (4, claims.view_as(near)[k]), (3, ~self.partition_mask.view_as(near)[k]),
+                            (2, ~self.portals.boundary[k]), (7, self.map.grid.active_taboo(now_s)[k] > 0), (8, ~found), (1, ~self.has_target), (10, ordered), (0, keep)):
+            why = torch.where(holds, code, why)
+        return why
 
     def _dock(self, frame):
         base = self.sim.pose()[0][:, 0].repeat_interleave(self.K, 0)
@@ -490,6 +503,8 @@ class Mission:
         self.way = adaptive_lookahead(path, self.cost[self.map.index(level)], self.explorer.lookahead_min,
                                       self.explorer.lookahead_max, self.probing)
         self.driving = away & ~self.relay & ~self.obj_hold & ~self.finished & ~(self.homing & self.at_berth) & (f.soc > 0.01)
+        if self.trace is not None:
+            self.trace.update(path=path, ceiling=ceiling, floor=count)
         return ceiling, survey
 
     def _rover_cmd(self, pose, yaw):
@@ -533,6 +548,8 @@ class Mission:
         self.explore_t += dt * exploring
 
         f = frame.map(lambda t: t[:, 1:].flatten(0, 1))
+        if self.trace is not None:
+            self.trace.update(frame=f, pose=pose[:, 1:].flatten(0, 1).clone(), yaw=yaw[:, 1:].flatten().clone())
         on = exploring.repeat_interleave(K) & ~self.lost
         # Roverlings leave one at a time so they do not collide beside the rover.
         away = on & (self.explore_t.repeat_interleave(K) > self.launch_t)
@@ -580,6 +597,7 @@ class Mission:
             vmax = self.design.max_speed * ceiling * self.speed_scale
             c[:, 0] = c[:, 0].clamp(-vmax, vmax)
             self.last_action = c / torch.tensor([MAX_V, MAX_W], device=self.dev)
+            asked = c.clone()
             c, touched = self.shield(c, f)
             self.sweeps += touched & self.driving
             driving = self.driving
@@ -614,6 +632,8 @@ class Mission:
                     self.pin_t[b] = 0.0
             c = torch.where(driving[:, None], c, 0.0)
             cmd[:, 1:] = c.view(M, K, 2)
+            if self.trace is not None:
+                self.trace.update(asked=asked, sent=c.clone(), touched=touched)
         s.active[:, 1:] = exploring[:, None].float() * (self.explore_t[:, None] > self.launch_t.view(M, K) + 12)
         # Roverlings only push against the rover once they are clear of it.
         s.step(cmd)

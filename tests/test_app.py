@@ -76,6 +76,21 @@ def test_run_an_experiment_then_watch_it_again(window):
     assert s.panel and a.edge() < a.size[0]
     a.press("2")
     assert s.show.focus == 2 and s.show.mode == "follow"
+    # The diagnosis view takes half of the window, and gives it back.
+    edge = a.edge()
+    a.press("d")
+    assert s.diagnosing and a.edge() < edge
+    a.side_t = 0.0
+    until(a, lambda: s.show.diagnosis and s.show.diagnosis.img)
+    a.press("1")
+    assert s.show.diagnosis.scout == 1
+    a.point(a.edge() + 60, 100)
+    span, far = s.show.diagnosis.span, s.show.dist
+    a.screen.scroll(1)
+    assert s.show.diagnosis.span < span and s.show.dist == far
+    a.press("d")
+    assert a.edge() == edge
+    a.press("2")
     end = s.show.now
     assert a.press("escape") and isinstance(a.screen, Choose)
 

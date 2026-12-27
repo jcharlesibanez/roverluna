@@ -42,6 +42,7 @@ class Tape:
     def __init__(self, world, info):
         self.info = dict(info, world=world.name, fingerprint=fingerprint(world))
         self.rows, self.maps, self.saved = [], Maps(), False
+        self.box = None  # the BlackBox with everything the roverlings worked with, if it is kept
         self.notes = []  # every message of the team, with when it was written and received
 
     def add(self, row, seen):
@@ -63,6 +64,8 @@ class Tape:
             img = Image.fromarray(picture)
             img.thumbnail((640, 400))
             img.save(folder / "picture.jpg")
+        if self.box is not None:
+            self.box.save(folder)
         last = self.rows[-1]
         info = dict(self.info, when=now.isoformat(timespec="seconds"), seconds=float(last["t"]), explored=float(last["explored"][0]), map_n=self.maps.n,
                     telemetry=[{k: r[k] for k in ("leaders", "rallies", "open_frontiers") if k in r} for r in self.rows],
