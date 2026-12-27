@@ -327,7 +327,8 @@ class _ActiveObjective:
 class DirectiveController:
     """Stateful mission-time executor for `MissionDirectives` (zones, pins/transects/relays, reactive triggers)."""
 
-    def __init__(self, directives: MissionDirectives, M: int, K: int, n: int, hint: torch.Tensor | None, has_cave: bool, device):
+    def __init__(self, directives: MissionDirectives, M: int, K: int, n: int, hint: torch.Tensor | None, has_cave: bool, device, off_limits=None):
+        self.off_limits = off_limits  # (M * K, 2, n, n) cells that no directive may open, or None
         self.M, self.K, self.n, self.hint, self.has_cave, self.dev = M, K, n, hint, has_cave, device
         self.directives = directives
         self.dynamic_zones: list[Zone] = []
@@ -351,6 +352,8 @@ class DirectiveController:
         self.focus_mask, self.keepout_mask = compile_zone_masks(
             all_zones, self.directives.knobs, self.M, self.K, self.n, self.hint, self.has_cave, self.dev,
         )
+        if self.off_limits is not None:
+            self.keepout_mask = self.keepout_mask | self.off_limits
 
     def process_triggers(self, notes_events: list[dict], frame, time_s: float):
         """Evaluate semantic/science triggers against new FieldNotes and onboard readings."""

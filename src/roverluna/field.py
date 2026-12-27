@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import warp as wp
-from scipy.ndimage import maximum_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter
 
 from .sun import SUN_ANGULAR_RADIUS
 from .terrain import N_HORIZON, World
@@ -26,6 +26,9 @@ class Terrain:
     coarse: wp.array3d(dtype=wp.float32)
     horizon: wp.array2d(dtype=wp.float32)
     ztop: wp.array(dtype=wp.float32)
+    # For maps with a sheer pit: metres from the edge of the opening, negative inside it.
+    edge: wp.array3d(dtype=wp.float32)
+    sheer: wp.array(dtype=wp.int32)
     n: wp.int32
     res: wp.float32
 
@@ -44,8 +47,17 @@ def upload(worlds: list[World], device=None) -> Terrain:
     t.coarse = wp.array(tiles.astype(np.float32), dtype=wp.float32, device=device)
     t.horizon = wp.array(np.stack([w.horizon for w in worlds]), dtype=wp.float32, device=device)
     t.ztop = wp.array([float(w.S.max()) for w in worlds], dtype=wp.float32, device=device)
+    sheer = [w.landing is not None for w in worlds]
+    edge = np.stack([_edge(w) if s else np.zeros((n, n) if any(sheer) else (1, 1), np.float32) for w, s in zip(worlds, sheer)])
+    t.edge = wp.array(edge, dtype=wp.float32, device=device)
+    t.sheer = wp.array(np.array(sheer, np.int32), dtype=wp.int32, device=device)
     t.n, t.res = worlds[0].S.shape[0], worlds[0].res
     return t
+
+
+def _edge(w: World):
+    hole = w.hole > 0.5
+    return gaussian_filter((distance_transform_edt(~hole) - distance_transform_edt(hole)) * w.res, 0.7).astype(np.float32)
 
 
 @wp.func
@@ -93,9 +105,50 @@ def floor_normal(t: Terrain, m: int, p: wp.vec3) -> wp.vec3:
 
 
 @wp.func
+def pit_edge(t: Terrain, m: int, p: wp.vec3) -> wp.vec3:
+    """Direction in the plane towards the opening of a sheer pit (x, y), and the distance to its edge, negative inside."""
+    gx = wp.clamp(p[0] / t.res, 0.0, float(t.n) - 1.001)
+    gy = wp.clamp(p[1] / t.res, 0.0, float(t.n) - 1.001)
+    ix, iy = int(gx), int(gy)
+    fx, fy = gx - float(ix), gy - float(iy)
+    a, b = t.edge[m, iy, ix], t.edge[m, iy, ix + 1]
+    c, d = t.edge[m, iy + 1, ix], t.edge[m, iy + 1, ix + 1]
+    dx = (b - a) * (1.0 - fy) + (d - c) * fy
+    dy = (c - a) * (1.0 - fx) + (d - b) * fx
+    s = wp.max(wp.sqrt(dx * dx + dy * dy), 1.0e-6)
+    return wp.vec3(-dx / s, -dy / s, (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy)
+
+
+@wp.func
+def pit_wall(t: Terrain, m: int, p: wp.vec3) -> wp.vec4:
+    """How a point that has sunk into the wall of a sheer pit gets out: the direction (x, y, 0) and the distance.
+
+    Heights alone can only push things up or down, which is wrong part way down a cliff. The distance is 0 where the
+    point is not in rock, or where up or down is the shorter way out.
+    """
+    none = wp.vec4(0.0, 0.0, 0.0, 0.0)
+    if t.sheer[m] == 0:
+        return none
+    c = cell(t, m, p[0], p[1])
+    if c[3] >= 1.5 or p[2] >= c[0] or p[2] <= c[1]:
+        return none
+    out = pit_edge(t, m, p)
+    depth = wp.max(out[2], 1.0e-3)
+    if depth > 1.0 or depth > c[0] - p[2]:
+        return none
+    if c[2] - c[1] > 0.05 and depth > p[2] - c[2]:  # under a roof, or only just into it
+        return none
+    return wp.vec4(out[0], out[1], 0.0, depth)
+
+
+@wp.func
 def surface_normal(t: Terrain, m: int, p: wp.vec3) -> wp.vec3:
     """Normal at a hit point, for either the floor or the roof."""
     g = ground(t, m, p)
+    if t.sheer[m] != 0 and g[1] >= FAR and p[2] - g[0] > 0.15:
+        out = pit_edge(t, m, p)
+        if wp.abs(out[2]) < 0.25 and cell(t, m, p[0], p[1])[0] - p[2] > 0.05:
+            return wp.vec3(out[0], out[1], 0.0)
     if g[1] - p[2] < p[2] - g[0]:
         e = t.res * 0.5
         dx = ground(t, m, p + wp.vec3(e, 0.0, 0.0))[1] - ground(t, m, p - wp.vec3(e, 0.0, 0.0))[1]

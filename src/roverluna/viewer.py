@@ -30,6 +30,22 @@ def _sheet(z, keep, res, step=2, down=False):
     return v, (f[:, ::-1] if down else f).astype(np.int32)
 
 
+def _walls(world):
+    """Triangles down the sides of a sheer pit, from the ground to its floor or to the roof of a tube."""
+    hole, res = world.hole > 0.5, world.res
+    low = np.where(world.C - world.F > 0.05, world.C, world.F)
+    quads = []
+    for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        y, x = np.nonzero(hole & ~np.roll(hole, (-dy, -dx), (0, 1)))  # a cell of the hole with rock on this side
+        cx, cy = (x + 0.5 * dx) * res, (y + 0.5 * dy) * res
+        ax, ay, bx, by = cx + 0.5 * dy * res, cy - 0.5 * dx * res, cx - 0.5 * dy * res, cy + 0.5 * dx * res
+        top, foot = world.S[y + dy, x + dx], low[y + dy, x + dx]
+        quads.append(np.stack([np.stack(p, -1) for p in ((ax, ay, foot), (ax, ay, top), (bx, by, top), (bx, by, foot))], 1))
+    v = np.concatenate(quads).astype(np.float32)
+    i = 4 * np.arange(len(v))
+    return v.reshape(-1, 3), np.concatenate([np.stack([i, i + 1, i + 2], 1), np.stack([i, i + 2, i + 3], 1)]).astype(np.int32)
+
+
 def view_model(scene, world: World, sun, body=None):
     """The scene's model plus terrain meshes and a Sun, for MuJoCo's own renderer."""
     from .bodies import resolve_body
@@ -44,10 +60,14 @@ def view_model(scene, world: World, sun, body=None):
     trench = hole & (world.S - world.F < 0.01) & past(tube, 6)  # the way in. The surface must not hang down to it like a curtain
     floor, roof = past(tube | hole, 3), past(tube, 3) & ~hole
     sheets = {"surface": (world.S, past(~hole, 2) & ~trench), "floor": (np.minimum(world.F, world.S), floor), "roof": (np.minimum(world.C, world.S), roof)}
+    meshes = {}
     for name, (z, keep) in sheets.items():
         v, f = _sheet(z, keep, world.res, down=name == "roof")
-        if len(f) == 0:
-            continue
+        if len(f):
+            meshes[name] = v, f
+    if world.landing is not None:
+        meshes["wall"] = _walls(world)
+    for name, (v, f) in meshes.items():
         mesh = spec.add_mesh()
         mesh.name, mesh.uservert, mesh.userface = name, v.ravel(), f.ravel()
         mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL

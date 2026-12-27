@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
 
 from .bodies import resolve_body
 from .coordinator import CaveCoordinator, assignments, elect_leaders
@@ -28,10 +28,14 @@ DRIVE_OUT, LOWER, RELEASE, EXPLORE = 0, 1, 2, 3
 LEVEL_SPLIT = 1.7  # m below the land around it where the map's lower level begins
 RADIO_RANGE, RADIO_ROCK = 60.0, 1.5  # m of open path, m of rock the signal survives
 CHARGE_RADIUS, CHARGE_W = 3.2, 60.0
+RIM_MARGIN = 2.5  # m that wheels stay back from the rim of a sheer pit. Odometry can be a metre out.
 
 
 def way_in(world, points=8):
-    """Places along the ramp, from its top to where the roof begins, as (points, 2). NaN if there is no cave."""
+    """Places from the top of the ramp to where the roof begins, as (points, 2). NaN if there is no cave.
+
+    Where the way in is a sheer pit, they lead over its rim and across its floor to the mouth of the tube.
+    """
     if world.centerline is None:
         return np.full((points, 2), np.nan)
     c = world.centerline
@@ -39,6 +43,14 @@ def way_in(world, points=8):
     roofed = (world.hole < 0.5) & (world.C - world.F > 0.5)
     end = int(np.argmax(roofed[i[:, 1], i[:, 0]]))
     return c[np.linspace(0, end, points).round().astype(int), :2]
+
+
+def pit_rim(world: World, n):
+    """The n x n map cells in a sheer pit or too close to its rim, which an orbiter would show. None if there is no such pit."""
+    if world.landing is None:
+        return None
+    i = np.minimum(((np.arange(n) + 0.5) * RES / world.res).astype(int), len(world.S) - 1)
+    return (distance_transform_edt(world.hole < 0.5) * world.res < RIM_MARGIN)[np.ix_(i, i)]
 
 
 def orbital_map(world: World, n):
@@ -72,11 +84,13 @@ class Mission:
             raise ValueError("One mothership carries 1 to 4 roverlings")
         self.K, self.M, self.coordinate, self.policy = n_roverlings, len(worlds), coordinate, policy
         has_cave = worlds[0].centerline is not None
+        # Wheels cannot get into a sheer pit, so by default its team surveys the ground around it.
+        sheer = any(w.landing is not None for w in worlds)
         if directives is not None:
             self.directives = directives
             self.cave_only = (directives.knobs.scope == "cave_only") and has_cave
         else:
-            self.cave_only = (True if cave_only is None else bool(cave_only)) and has_cave
+            self.cave_only = (not sheer if cave_only is None else bool(cave_only)) and has_cave
             self.directives = MissionDirectives(knobs=PolicyKnobs(scope="cave_only" if self.cave_only else "all"))
         if self.policy is not None and hasattr(self.policy, "reset_state"):
             self.policy.reset_state()
@@ -172,7 +186,13 @@ class Mission:
         self.obj_hold = z(dtype=torch.bool)
         self.own_swath = torch.zeros(B, 2, self.map.n, self.map.n, dtype=torch.bool, device=dev)
         self.peer_claims = [{} for _ in range(B)]  # b -> {peer_b: (swath_mask, timestamp_s)}
-        self.directive_ctrl = DirectiveController(self.directives, self.M, n_roverlings, self.map.n, self.hint, has_cave, dev)
+        off_limits = None
+        if sheer:
+            off_limits = torch.zeros(B, 2, self.map.n, self.map.n, dtype=torch.bool, device=dev)
+            for e, w in enumerate(worlds):
+                if w.landing is not None:
+                    off_limits[e * n_roverlings : (e + 1) * n_roverlings, 0] = torch.as_tensor(pit_rim(w, self.map.n), device=dev)
+        self.directive_ctrl = DirectiveController(self.directives, self.M, n_roverlings, self.map.n, self.hint, has_cave, dev, off_limits)
         if focus_mask is not None:
             fm = torch.as_tensor(focus_mask, dtype=torch.float32, device=dev)
             self.directive_ctrl.focus_mask = fm.repeat_interleave(n_roverlings, 0) if fm.shape[0] == self.M else fm

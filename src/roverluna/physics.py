@@ -18,7 +18,7 @@ import warp as wp
 
 from . import field
 from .bodies import resolve_body
-from .field import Terrain, floor_normal, ground
+from .field import Terrain, floor_normal, ground, pit_wall
 from .robots import Scene
 from .terrain import World
 
@@ -32,9 +32,18 @@ SOIL = dict(kc=1400.0, kphi=820000.0, c=170.0, phi=33.0, K=0.018, dig=0.06)
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
 
+@wp.func
+def scrape(n: wp.vec3, z: float, v: wp.vec3, k: float, d: float) -> wp.vec3:
+    """Force on a point z metres into something solid, as a damped spring along n with friction across it."""
+    vn = wp.dot(v, n)
+    fn = wp.clamp(k * z - d * vn, 0.0, 3.0 * k * z)
+    vt = v - n * vn
+    return n * fn - vt * (0.6 * fn / wp.max(wp.length(vt), 0.05))
+
+
 @wp.kernel
 def wheel_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dtype=wp.int32), geom: wp.array(dtype=wp.vec3),
-                 root: wp.array(dtype=wp.int32), soil: wp.array2d(dtype=wp.float32), dt: float, rock_stiffen: float,
+                 share: wp.array(dtype=wp.float32), root: wp.array(dtype=wp.int32), soil: wp.array2d(dtype=wp.float32), dt: float, rock_stiffen: float,
                  xpos: wp.array2d(dtype=wp.vec3), xquat: wp.array2d(dtype=wp.quat), com: wp.array2d(dtype=wp.vec3),
                  cvel: wp.array2d(dtype=wp.spatial_vector), xipos: wp.array2d(dtype=wp.vec3),
                  shear: wp.array2d(dtype=wp.vec2), dig: wp.array2d(dtype=wp.float32),
@@ -77,6 +86,13 @@ def wheel_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dt
         tan = fwd * wp.cos(a) - down * sa
         for side in range(2):
             P = c + rad * r + axis * (width * (float(side) - 0.5) * 0.7)
+            wall = pit_wall(t, m, P)
+            if wall[3] > 0.0:
+                n = wp.vec3(wall[0], wall[1], 0.0)
+                push = scrape(n, wp.min(wall[3], 0.15), vc + wp.cross(om, P - c), 60.0 * share[w], 1.5 * share[w])
+                F += push
+                T += wp.cross(P - xipos[e, b], push)
+                continue
             g = ground(t, m, P + wp.vec3(0.0, 0.0, 0.5 * r))
             rock = wp.clamp(g[2], 0.0, 1.0)
             rut = dig[e, w] * wp.max(0.0, 1.0 - 4.0 * sa * sa) * (1.0 - rock)
@@ -142,6 +158,12 @@ def hull_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dty
     d = mass[i] * 18.0
     for p in range(start[i], start[i + 1]):
         P = xpos[e, b] + wp.quat_rotate(rot, points[p])
+        wall = pit_wall(t, map_id[e], P)
+        if wall[3] > 0.0:
+            f = scrape(wp.vec3(wall[0], wall[1], 0.0), wp.min(wall[3], 0.15), wp.spatial_bottom(vel) + wp.cross(om, P - com[e, b]), k, d)
+            F += f
+            T += wp.cross(P - xipos[e, b], f)
+            continue
         g = ground(t, map_id[e], wp.vec3(P[0], P[1], wp.max(P[2], xpos[e, b][2])))
         low, high = g[0] - P[2], P[2] - g[1]
         if low <= 0.0 and high <= 0.0:
@@ -152,11 +174,7 @@ def hull_kernel(t: Terrain, map_id: wp.array(dtype=wp.int32), body: wp.array(dty
             n = floor_normal(t, map_id[e], wp.vec3(P[0], P[1], wp.max(P[2], xpos[e, b][2])))
             z = low * n[2]
         z = wp.min(z, 0.15)
-        v = wp.spatial_bottom(vel) + wp.cross(om, P - com[e, b])
-        vn = wp.dot(v, n)
-        fn = wp.clamp(k * z - d * vn, 0.0, 3.0 * k * z)
-        vt = v - n * vn
-        f = n * fn - vt * (0.6 * fn / wp.max(wp.length(vt), 0.05))
+        f = scrape(n, z, wp.spatial_bottom(vel) + wp.cross(om, P - com[e, b]), k, d)
         F += f
         T += wp.cross(P - xipos[e, b], f)
     bump[e, i] = wp.max(bump[e, i], wp.length(F))
@@ -210,6 +228,7 @@ class Sim:
             V = lambda a, t: wp.array(np.asarray(a, np.float32), dtype=t)
             self.w_body = I(wb)
             self.w_geom = V([[specs[i].wheel_radius, specs[i].wheel_width, scene.model.body_mass[b]] for i, b in zip(self.wheel_robot, wb)], wp.vec3)
+            self.w_share = V([scene.model.body_subtreemass[scene.body[i]] / specs[i].n_wheels for i in self.wheel_robot], wp.float32)
             self.w_root = I(scene.model.body_rootid[wb])
             self.w_rob = I(self.wheel_robot)
             m_dof = list(np.concatenate(scene.wheel_dof))
@@ -346,7 +365,7 @@ class Sim:
     def _substep(self):
         m, d = self.m, self.d
         mjw.step1(m, d)
-        wp.launch(wheel_kernel, (self.nenv, self.nwheel), [self.terrain, self._map, self.w_body, self.w_geom, self.w_root, self._soil, self.dt, self.rock_stiffen,
+        wp.launch(wheel_kernel, (self.nenv, self.nwheel), [self.terrain, self._map, self.w_body, self.w_geom, self.w_share, self.w_root, self._soil, self.dt, self.rock_stiffen,
                   d.xpos, d.xquat, d.subtree_com, d.cvel, d.xipos, self._shear, self._dig], [d.xfrc_applied, self._tele])
         wp.launch(hull_kernel, (self.nenv, self.nrob), [self.terrain, self._map, self.h_body, self.h_start, self.h_pts, self.h_mass, self.h_rad, self.nrob,
                   self._active, d.xpos, d.xquat, d.subtree_com, d.cvel, d.xipos], [d.xfrc_applied, self._bump])

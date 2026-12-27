@@ -15,12 +15,19 @@ from .terrain import KINDS, RES, World, bumps, make_world, slope_deg
 RELIEF = 0.46  # m of height change over 0.75 m, the same limit the route planner uses
 HALF_WIDTH = 0.25  # m
 EDGE = 1.5  # m at the map border where the robots do not go
+HOP = 3.2  # m: the highest step that thrusters are to take a roverling over, inside a cave under a sheer pit
 SOLID = 1e3
 MIN_CAVE_SIZE = 48  # m. A way in and a tube do not fit on less.
 
 
-def reachable(world: World, start_xy):
-    """Masks (outside, cave) of the ground that can be driven to from start_xy, at the world's resolution."""
+def reachable(world: World, start_xy, hop=None):
+    """Masks (outside, cave) of the ground that can be driven to from start_xy, at the world's resolution.
+
+    Nothing can drive into a sheer pit. In a world that has one, the ground that can be reached from its landing place
+    counts too, with steps of up to `hop` metres on the way (HOP unless given). With hop=0 only wheels count, and only
+    from start_xy itself.
+    """
+    hop = (HOP if world.landing is not None else 0.0) if hop is None else hop
     hole = world.hole > 0.5
     open_tube = hole | (world.C - world.F > 0.5)
     outside, tube = np.where(hole, world.F, world.S), np.where(open_tube, world.F, SOLID)
@@ -28,21 +35,29 @@ def reachable(world: World, start_xy):
     m = int(EDGE / world.res)
     inner = np.zeros(hole.shape, bool)
     inner[m:-m, m:-m] = True
-    free = [(maximum_filter(z, k) - minimum_filter(z, k) < RELIEF) & (z < SOLID / 2) & inner for z in (outside, tube)]
-    names, count = zip(*(label(f, np.ones((3, 3))) for f in free))
+    relief = [maximum_filter(z, k) - minimum_filter(z, k) for z in (outside, tube)]
+    free = [(d < RELIEF) & (z < SOLID / 2) & inner for d, z in zip(relief, (outside, tube))]
+    passable = [(d < RELIEF + hop) & (z < SOLID / 2) & inner for d, z in zip(relief, (outside, tube))] if hop else free
+    names, count = zip(*(label(f, np.ones((3, 3))) for f in passable))
     # Both layers are the same ground where the roof is missing, which is how the two connect.
-    both = hole & free[0] & free[1]
+    both = hole & passable[0] & passable[1]
     a, b = names[0][both], names[1][both] + count[0]
     n = count[0] + count[1] + 1
     _, group = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)
-    x, y = (np.asarray(start_xy[:2]) / world.res).astype(int)
-    r = int(4.0 / world.res)
-    near = names[0][max(y - r, 0) : y + r, max(x - r, 0) : x + r]
-    near = near[near > 0]
-    if len(near) == 0:
-        raise ValueError("the start is not on ground a roverling can drive on")
-    home = group[np.bincount(near).argmax()]
-    hit = [free[0] & (group[names[0]] == home), free[1] & (group[np.where(names[1] > 0, names[1] + count[0], 0)] == home)]
+
+    def around(xy, reach):
+        x, y = (np.asarray(xy[:2]) / world.res).astype(int)
+        r = int(reach / world.res)
+        at = np.s_[max(y - r, 0) : y + r, max(x - r, 0) : x + r]
+        # The ground beside a pit is not the ground in it.
+        near = names[0][at][(hole[at] == hole[y, x]) & free[0][at]] if world.landing is not None else names[0][at]
+        near = near[near > 0]
+        if len(near) == 0:
+            raise ValueError("the start is not on ground a roverling can drive on")
+        return group[np.bincount(near).argmax()]
+
+    home = [around(start_xy, 4.0)] + ([around(world.landing, 1.5)] if hop and world.landing is not None else [])
+    hit = [free[0] & np.isin(group[names[0]], home), free[1] & np.isin(group[np.where(names[1] > 0, names[1] + count[0], 0)], home)]
     # The wheels reach a little past the centre line.
     hit = [binary_dilation(h, iterations=w) & inner for h in hit]
     return hit[0] & ~hole | hole & (hit[0] | hit[1]), hit[1] & open_tube & ~hole
@@ -65,7 +80,9 @@ def mission_world(kind="cave", seed=0, difficulty=0.4, size=64, body=None) -> tu
                 d /= np.linalg.norm(d)
                 p = c[0, :2] - d * 8.0
                 tube = (w.hole < 0.5) & (w.C - w.F > 0.5)
-                if reachable(w, p)[1].sum() > 0.6 * tube.sum():
+                # Wheels must also get well into the tube from the landing place under a sheer pit, before the first hop.
+                rolls = w.landing is None or reachable(w, w.landing, hop=0)[1].sum() > 0.25 * tube.sum()
+                if rolls and reachable(w, p)[1].sum() > 0.6 * tube.sum():
                     return w, np.array([p[0], p[1], np.arctan2(d[1], d[0])], np.float32)
             except ValueError:
                 continue

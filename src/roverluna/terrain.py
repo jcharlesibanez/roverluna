@@ -25,6 +25,7 @@ RES = 0.1  # metres per cell
 DATA = Path(__file__).resolve().parents[2] / "data"
 LOLA_URL = "https://pgda.gsfc.nasa.gov/data/LOLA_5mpp/{s}/{s}_final_adj_5mpp_surf.tif"
 MOON_R = 1737.4e3
+MARE = (14.09, -56.77)  # latitude and longitude of the Marius Hills pit, where maps with a sheer skylight are placed
 N_HORIZON = 360
 
 
@@ -48,6 +49,7 @@ class World:
     centerline: np.ndarray | None = None  # (k, 3) the main tube, from the top of the way in
     body_id: str = "moon"
     marks: tuple = ()  # (name, x, y) of places in a cave, for people. The robots are not told.
+    landing: np.ndarray | None = None  # (x, y) of clear floor under a sheer pit. None where every cave can be driven into.
 
     @property
     def ground(self) -> np.ndarray:
@@ -303,6 +305,7 @@ class _Passage:
     level: np.ndarray  # height of the floor
     width: np.ndarray
     height: np.ndarray
+    steps: tuple = ()  # (kind, place on the path, height): a "step" up or down, or a "dam" of boulders across the passage
 
     def sealed(self):
         """The same passage, going on a little further to where hardened lava closes it off."""
@@ -312,7 +315,7 @@ class _Passage:
         fade = 1 - np.linspace(0, 1, k) ** 1.5
         join = np.concatenate
         return _Passage(join([self.path, self.path[-1] + t * d / np.hypot(*d)]), join([self.level, np.full(k, self.level[-1])]),
-                        join([self.width, self.width[-1] * (0.4 + 0.6 * fade)]), join([self.height, self.height[-1] * fade]))
+                        join([self.width, self.width[-1] * (0.4 + 0.6 * fade)]), join([self.height, self.height[-1] * fade]), self.steps)
 
 
 def _along(path, X, Y, warp, reach):
@@ -328,6 +331,20 @@ def _along(path, X, Y, warp, reach):
     dist[box] = np.minimum(d, reach).reshape(shape)
     at[box] = fine[np.minimum(i, len(fine) - 1)].reshape(shape)
     return dist, at
+
+
+def _barriers(steps, at):
+    """How far steps and dams raise the floor and the roof at places along a passage. The roof always rises first."""
+    lift, vault = np.zeros_like(at, float), np.zeros_like(at, float)
+    for kind, place, h in steps:
+        s = (at - place) * STRIDE
+        if kind == "dam":
+            lift += h * np.exp(-((s / 0.45) ** 2) / 2)
+            vault += h * np.exp(-((s / 1.5) ** 2) / 2)
+        else:
+            lift += h * np.clip(s / 0.15, 0, 1)
+            vault += h * np.clip(s / 2.0 + (h > 0), 0, 1)
+    return lift, vault
 
 
 def _pit_wall(x, H):
@@ -364,6 +381,19 @@ def _entrance(S, land, rng, size, inset, ramp, along=(0.25, 0.75), bend=0.25):
 
 
 @dataclass
+class _Pit:
+    """A sheer hole in the roof of a deep tube."""
+
+    centre: np.ndarray
+    radius: float
+    stretch: tuple  # (angle of the long axis, length over width)
+    landing: np.ndarray
+    mouth: int  # where on the main path the roof begins
+    mound: tuple  # (x, y, height, radius) of the heap of fallen roof
+    funnel: tuple  # (depth, width) of the loose soil that has slumped in around the rim
+
+
+@dataclass
 class _Plan:
     """The layout of a cave, before it is carved."""
 
@@ -382,6 +412,7 @@ class _Plan:
     lanes: list = field(default_factory=list)  # (path, from, to, side): boulders on one side of a passage, or on both for side 0
     tilts: list = field(default_factory=list)  # (path, from, to, grade): floor that slopes sideways
     sags: list = field(default_factory=list)  # (path, from, to, clearance): roof that hangs low
+    pit: _Pit | None = None  # a sheer way in. Otherwise the way in is a ramp.
 
 
 def _tube_plan(rng, S, land, size, inset, d, tp, deep):
@@ -461,6 +492,95 @@ def _tube_plan(rng, S, land, size, inset, d, tp, deep):
         taken.append(br)
         passages.append(part if rejoins else part.sealed())
     return _Plan(path, floor, k, main, passages, taken, width, depth, roof)
+
+
+APPROACH = 5.0  # m from the top of the path to the rim of a sheer pit
+
+
+def _pit_plan(rng, S, land, size, inset, d, tp, steps, funnel):
+    """A skylight: a sheer hole where the roof of a deep tube fell in, with passages leading away from its floor.
+
+    The path starts on the surface, crosses the rim and the hole, and goes on into the main tube. A second tube leaves
+    the pit on another side, and others branch off the main one. Steps and dams lie past the places where passages
+    split, so that a roverling on wheels can still see much of the cave from the landing place.
+    """
+    room = np.clip((size - 48) / 48, 0, 1)
+    R = rng.uniform(4.4, 5.4 + 2.0 * room)
+    width = min(rng.uniform(4.6, 5.4 + 2.0 * room) * tp.cave_width_scale, 1.6 * R)
+    height, drop = rng.uniform(3.7, 5.2), rng.uniform(14.0, 24.0)
+    near = APPROACH + R
+    start, heading = _entrance(S, land, rng, size, inset, near + R, along=(0.3, 0.7))
+    ahead = np.array([np.cos(heading), np.sin(heading)])
+    centre = np.asarray(start) + near * ahead
+    margin, gap = 4.0 + width / 2, 1.5 * width + 2
+    k, mouth = int(round(near / STRIDE)), int(np.ceil((near + R) / STRIDE))
+    # No tube may come back to the pit, or run under the ground that the rover drives up on.
+    approach = np.asarray(start) + np.arange(-10, near - R, STRIDE)[:, None] * ahead
+
+    def clear(p, avoid=None, after=0):
+        """The part of a path before it first comes back to the pit, the approach or another passage."""
+        r = np.hypot(*(p - centre).T)
+        bad = (r < R + width / 2 + 2) | (cKDTree(approach).query(p)[0] < width)
+        if avoid is not None and len(avoid):
+            bad |= cKDTree(avoid).query(p)[0] < gap
+        out = np.nonzero(bad & (np.arange(len(p)) > after))[0]
+        return p[: out[0]] if len(out) else p
+
+    away = mouth + int((width / 2 + 3) / STRIDE)  # by here a passage has left the pit
+    path = max((clear(_wander(rng, size, start, heading, near + R + size * rng.uniform(0.7, 1.1), margin, np.zeros((0, 2)), gap, near + R + 3), after=away)
+                for _ in range(8)), key=len)
+    m = len(path)
+    if m < mouth + 30:
+        raise ValueError("no room for a cave under this pit")
+    arc = np.arange(m) * STRIDE
+    base = float(land(centre[None])[0]) - drop
+    inside = np.clip((arc - near - R - 3) / 4, 0, 1)
+    wavy = np.clip(_smooth_noise(rng, m, 8.0, 0.25), -0.5, 0.5) - rng.uniform(0, 0.03) * np.clip(arc - near - R - 3, 0, None)
+    floor = np.where(arc < APPROACH, land(path), base + inside * wavy)
+    swell = 1 + np.clip(_smooth_noise(rng, m, 5.0, 0.15), -0.25, 0.3)
+    main = _Passage(path, floor, width * swell, height * (0.6 + 0.4 * swell))
+    taken, passages, last = [path], [], mouth
+
+    def add(p, level, w, first, chance):
+        """A side passage, perhaps with something in the way that wheels cannot pass."""
+        a = np.arange(len(p))
+        at = rng.uniform(0.45, 0.6) * (len(p) - first) + first
+        lucky, dam, way, tall = rng.random() < chance, rng.random() < 0.5, rng.choice([-1, 1]), rng.uniform(0, 1)
+        barrier = ("dam", at, 1.5 + 0.9 * tall) if dam else ("step", at, way * (1.5 + 1.5 * tall))
+        found = (barrier,) if steps and lucky and first + 12 < at < len(p) - 12 else ()
+        roof = np.maximum(height * (1 - np.minimum(a * STRIDE / 5, 1) * rng.uniform(0.05, 0.2)), 3.1)
+        passages.append(_Passage(p, level, w * (1 + np.clip(_smooth_noise(rng, len(p), 4.0, 0.12), -0.2, 0.3)), roof, found).sealed())
+        taken.append(p)
+
+    other = heading + rng.choice([-1, 1]) * rng.uniform(1.75, 2.2)
+    leave = int((R + width / 2 + 3) / STRIDE)
+    p = clear(_wander(rng, size, centre, other, R + size * rng.uniform(0.25, 0.5), margin, approach, gap, R + 3), path[mouth:], leave)
+    if len(p) > leave + 14:
+        add(p, np.full(len(p), base), 0.85 * width, leave, 0.6)
+    for _ in range(int(rng.integers(1, 3)) + int(size // 64)):
+        j = int(rng.integers(mouth + 14, max(mouth + 15, int(mouth + 0.6 * (m - mouth)))))
+        side, w = rng.choice([-1, 1]), width * rng.uniform(0.6, 0.8)
+        tangent = path[min(j + 1, m - 1)] - path[j - 1]
+        others = np.concatenate([path[np.abs(np.arange(m) - j) > 2 * gap / STRIDE], *taken[1:]])
+        p = clear(_wander(rng, size, path[j], np.arctan2(tangent[1], tangent[0]) + side * rng.uniform(0.7, 1.2),
+                          rng.uniform(16, 20 + 0.3 * size), margin, others, gap), others)
+        if len(p) < 24 or cKDTree(path).query(p[-1])[0] < gap:
+            continue
+        add(p, np.full(len(p), floor[j]), w, int(gap / STRIDE), 0.7)
+        last = max(last, j)
+    j = int(max(last + 16, mouth + rng.uniform(0.62, 0.75) * (m - mouth)))
+    barrier = ("step", j, rng.choice([-1, 1]) * rng.uniform(1.5, 3.0))
+    if steps and j < m - 12:
+        main.steps = (barrier,)
+
+    left = np.array([-ahead[1], ahead[0]])
+    heap = centre - 0.32 * R * ahead + rng.uniform(-0.15, 0.15) * R * left
+    # Each choice is drawn whether it is used or not, so that `steps` and `funnel` change nothing else about a map.
+    slump, usual = (rng.uniform(0.4, 1.0), rng.uniform(1.8, 2.8)), rng.random() < 0.75
+    slump = slump if (usual if funnel is None else funnel) else (0.0, 1.0)
+    pit = _Pit(centre, R, (rng.uniform(0, np.pi), rng.uniform(1.0, 1.2)), centre + 0.45 * R * ahead, mouth,
+               (*heap, rng.uniform(0.19, 0.26) * R, 0.36 * R), slump)
+    return _Plan(path, floor, k, main, [main.sealed(), *passages], taken, width, drop, drop - height, pit=pit)
 
 
 HUB_SIZE = 96  # m: the least that the hub cave fits on
@@ -689,7 +809,7 @@ def _beside(path, X, Y, reach):
     return dist, at, take(along[:, 0]) * (Y - take(path[:, 1])) - take(along[:, 1]) * (X - take(path[:, 0]))
 
 
-def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface", skylights=True, deep=False, hub=False, course=False, body=None) -> World:
+def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surface", skylights=True, deep=False, hub=False, course=False, pit=False, steps=True, funnel=None, body=None) -> World:
     """A lava tube under generated or NASA ground, entered where its roof has fallen in.
 
     The tube winds, widens and narrows, and splits into side passages that end in hardened lava or join up again. Its
@@ -697,6 +817,8 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     `skylights=False`. With `deep=True`, generates a larger multi-branch sealed cave with a single surface opening.
     With `hub=True`, the layout is _hub_plan's: one tunnel, a great hall and four ways on from it. With `course=True` it is
     _course_plan's: a compact loop for training, where easy ground lies beside hard ground.
+    With `pit=True` it is _pit_plan's: a deep tube under a sheer skylight, which cannot be driven into. There, `steps`
+    puts drops and boulder dams in the passages, and `funnel` chooses whether soil has slumped in around the rim.
     inset is the distance from the map edge to the top of the way in.
     """
     from .bodies import resolve_body
@@ -711,9 +833,11 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     broad = gaussian_filter(S[::5, ::5], 4.0 / (5 * RES))
     land = lambda p: map_coordinates(broad, [p[:, 1] / (5 * RES), p[:, 0] / (5 * RES)], order=1, mode="nearest")
     room = np.clip((size - 32) / 32, 0, 1)
-    plan = _hub_plan(rng, S, land, size, d, tp) if hub else _course_plan(rng, S, land, size, inset, d, tp) if course else _tube_plan(rng, S, land, size, inset, d, tp, deep)
+    plan = _hub_plan(rng, S, land, size, d, tp) if hub else _course_plan(rng, S, land, size, inset, d, tp) if course else _pit_plan(rng, S, land, size, inset, d, tp, steps, funnel) if pit else _tube_plan(rng, S, land, size, inset, d, tp, deep)
     path, floor, k, main, passages, taken = plan.path, plan.floor, plan.k, plan.main, plan.passages, plan.taken
     width, depth, roof, m = plan.width, plan.depth, plan.roof, len(plan.path)
+    sheer = plan.pit
+    brow_at = sheer.mouth if sheer else k  # where on the path the roof begins
 
     g = np.arange(n, dtype=np.float32) * RES
     X, Y = np.meshgrid(g, g)
@@ -743,6 +867,9 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
         old = ledge * (1 + np.sin(s / 7 + phase)) / 2 / (1 + np.exp(-(x - 0.7) * half / 0.2))
         fl = take(p.level) + ripple + old + np.clip(r - 0.75 * half, 0, None) * (0.4 + 0.15 * np.sin(s / 3 + phase))
         ce = take(p.level) + take(p.height) * np.sqrt(np.clip(1 - x**2.4, 0, 1)) + crust[here] * np.clip(1.4 - x, 0, 1)
+        if p.steps:
+            lift, vault = _barriers(p.steps, a)
+            fl, ce = fl + lift, ce + vault
         ok = (x < 1) & (ce > fl + 0.05) & (a >= first)
         i = here[0][ok], here[1][ok]
         walls[i] = np.where(share[i] > 0, np.minimum(walls[i], x[ok]), x[ok])
@@ -768,7 +895,7 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     hole = np.zeros((n, n), bool)
     normal = np.gradient(gaussian_filter1d(path, 3, axis=0, mode="nearest"), axis=0)[:, ::-1] * [-1, 1]
     normal /= np.hypot(*normal.T)[:, None]
-    spots = lambda first: int(rng.integers(min(k + first, m - 6), m - 4))
+    spots = lambda first: int(rng.integers(min(brow_at + first, m - 6), m - 4))
 
     def around(c, wobble=1.0):
         return np.hypot(X + wobble * warp[0] - c[0], Y + wobble * warp[1] - c[1])
@@ -799,29 +926,50 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
         F += 0.3 * s * np.exp(-((r / s) ** 2) / 2)
         rubble = np.maximum(rubble, 0.8 * np.exp(-((r / (1.3 * s)) ** 2)))
 
-    # The way in. Its walls have slumped, and the roof ends in a ragged brow where the tube goes underground.
-    dist, at = _along(path[: k + 1], X, Y, warp, 6.0 + 2.2 * depth)
-    take = lambda v: np.interp(at, np.arange(k + 1), v[: k + 1])
-    H = np.maximum(wide - take(floor), 0.05)
-    core = np.clip((dist - 0.25 * width) / 1.5, 0, 1)  # fine debris has filled in the middle of the ramp
-    cut = take(floor) + _pit_wall(dist - 0.4 * take(main.width), H) + (0.25 + 0.6 * core) * rough
-    fill = 1 - np.clip((dist - 0.3 * width) / 1.5, 0, 1)
-    S = S + fill * np.clip(take(floor) + 0.25 * rough - S, 0, None)
-    pit = (cut < S) & (dist < 5.9 + 2.2 * depth)
-    S = np.where(pit, cut, S)
-    beyond = tube & (at >= k - 0.5)  # past the end of the ramp, inside the tube
-    S = np.where(pit & beyond & (S < C + 0.8), np.minimum(F, S), S)
-    brow = pit & beyond & (S > F)
-    hole |= pit & ~brow
-    if not skylights and hole.any():
-        from scipy.ndimage import label as cc_label
-        lab, cnt = cc_label(hole)
-        if cnt > 1:
-            sizes = np.bincount(lab.ravel())
-            sizes[0] = 0
-            hole = lab == int(sizes.argmax())
-    F = np.where(pit & ~brow, S, F)
-    tube &= ~(pit & ~brow)
+    if sheer:
+        # The hole goes straight down through the roof. Its floor is that of the tube, under a heap of what fell in.
+        (cx, cy), (turn, ratio), (hx, hy, tall, spread) = sheer.centre, sheer.stretch, sheer.mound
+        # Rock breaks along smooth faces. Finer raggedness would stand out as fins, all the way down.
+        x, y = X + 1.4 * gaussian_filter(warp[0], 6) - cx, Y + 1.4 * gaussian_filter(warp[1], 6) - cy
+        r = np.hypot((x * np.cos(turn) + y * np.sin(turn)) / ratio**0.5, (y * np.cos(turn) - x * np.sin(turn)) * ratio**0.5)
+        hole |= r < sheer.radius
+        rim = np.clip(r - sheer.radius, 0, None)
+        S = S + np.clip(2 - rim / 4, 0, 1) * (np.clip(S - wide, -0.25, 0.35) - (S - wide)) - sheer.funnel[0] * np.exp(-rim / sheer.funnel[1])
+        side = distance_transform_edt(tube | hole) * RES  # to the nearest wall
+        F = np.where(hole, floor[k] + 0.5 * np.clip(1.1 - side, 0, None) + rough, F)
+        heap = np.hypot(X + warp[0] - hx, Y + warp[1] - hy) / spread
+        F = F + tall * np.exp(-(heap**2) / 2)
+        rubble = np.maximum(rubble, 0.7 * np.exp(-((heap / 1.4) ** 2)))
+        ramp, tube = np.zeros_like(hole), tube & ~hole
+        chance = np.where(hole, 0.12 + 0.5 * np.clip(1 - side / 1.5, 0, 1), 0.08 + 0.35 * np.clip(walls, 0, 1) ** 3) + 0.9 * rubble
+        chance[np.hypot(X - sheer.landing[0], Y - sheer.landing[1]) < 1.7] = 0
+    else:
+        # The way in. Its walls have slumped, and the roof ends in a ragged brow where the tube goes underground.
+        dist, at = _along(path[: k + 1], X, Y, warp, 6.0 + 2.2 * depth)
+        take = lambda v: np.interp(at, np.arange(k + 1), v[: k + 1])
+        H = np.maximum(wide - take(floor), 0.05)
+        core = np.clip((dist - 0.25 * width) / 1.5, 0, 1)  # fine debris has filled in the middle of the ramp
+        cut = take(floor) + _pit_wall(dist - 0.4 * take(main.width), H) + (0.25 + 0.6 * core) * rough
+        fill = 1 - np.clip((dist - 0.3 * width) / 1.5, 0, 1)
+        S = S + fill * np.clip(take(floor) + 0.25 * rough - S, 0, None)
+        pit = (cut < S) & (dist < 5.9 + 2.2 * depth)
+        S = np.where(pit, cut, S)
+        beyond = tube & (at >= k - 0.5)  # past the end of the ramp, inside the tube
+        S = np.where(pit & beyond & (S < C + 0.8), np.minimum(F, S), S)
+        brow = pit & beyond & (S > F)
+        hole |= pit & ~brow
+        if not skylights and hole.any():
+            from scipy.ndimage import label as cc_label
+            lab, cnt = cc_label(hole)
+            if cnt > 1:
+                sizes = np.bincount(lab.ravel())
+                sizes[0] = 0
+                hole = lab == int(sizes.argmax())
+        F = np.where(pit & ~brow, S, F)
+        tube &= ~(pit & ~brow)
+        foot = np.clip((dist - 0.35 * width) / 2, 0, 1) * np.clip((H - 1.5) / 3, 0, 1) * (cut < wide - 0.45 * H)
+        chance = np.where(pit, 0.1 + 0.6 * foot, 0.08 + 0.35 * np.clip(walls, 0, 1) ** 3) + 0.9 * rubble
+        ramp = pit
 
     inside = tube | hole
     solid = ~inside
@@ -831,8 +979,6 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     C = np.where(tube & ~hole, np.minimum(C, S - 0.6), F)
     rock_f = np.zeros_like(F)
     # Boulders lie along the walls and on the heaps. The middle of each passage stays open.
-    foot = np.clip((dist - 0.35 * width) / 2, 0, 1) * np.clip((H - 1.5) / 3, 0, 1) * (cut < wide - 0.45 * H)
-    chance = np.where(pit, 0.1 + 0.6 * foot, 0.08 + 0.35 * np.clip(walls, 0, 1) ** 3) + 0.9 * rubble
     for p, start, end, side in plan.lanes:
         dist, at, off = _beside(p, X, Y, 3.5)
         here = (dist < 3.4) & (at > start) & (at < end)
@@ -841,7 +987,7 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     for p in taken:
         chance[_along(p, X, Y, None, 1.0)[0] < 0.9] = 0
     add_rocks(F, rock_f, RES, rng, (0.35 + 0.5 * d) * tp.rock_density_scale, dmax=1.0, chance=chance * inside)
-    S = np.where(pit & hole, F, S)
+    S = np.where(ramp & hole, F, S)
     C = np.where(tube & ~hole, np.maximum(C, F), F)
 
     # Inside solid rock, copy the nearest tube or pit edge, so interpolated walls stay vertical and rims meet the surface.
@@ -857,15 +1003,17 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     inner = tube & ~hole & (C - F > 1.2)
     goals = np.stack(_safe_points(F, RES, rng, 512, max_slope=11, margin=3.0, clearance=0.4, mask=inner), 1).astype(np.float32)
     # Roverlings start inside the tube mouth, on the ramp, or deeper in, for training variety.
-    i = rng.integers(max(k - 8, 2), max(m - 6, k), 256)
+    i = rng.integers(k + int(0.45 * sheer.radius / STRIDE) if sheer else max(k - 8, 2), max(m - 6, k), 256)
     sp, nx = path[i], path[np.minimum(i + 2, m - 1)]
     yaw = np.arctan2(nx[:, 1] - sp[:, 1], nx[:, 0] - sp[:, 0]) + np.pi * (rng.random(256) < 0.3)
     prefix = "" if b.id == "moon" else f"{b.id}-"
-    default_name = f"{prefix}cave-course-{seed}" if course else f"{prefix}deep-cave-{seed}" if deep else f"{prefix}hub-cave-{seed}" if hub else f"{prefix}{'cave' if ground == 'surface' else 'polar-cave'}-{seed}"
+    default_name = f"{prefix}skylight-cave-{seed}" if sheer else f"{prefix}cave-course-{seed}" if course else f"{prefix}deep-cave-{seed}" if deep else f"{prefix}hub-cave-{seed}" if hub else f"{prefix}{'cave' if ground == 'surface' else 'polar-cave'}-{seed}"
+    place = dict(lat=MARE[0], lon=MARE[1]) if sheer and b.id == "moon" else {}
     return replace(base, S=S, F=F, C=C, hole=hole.astype(np.float32), rock=np.where(inside, rock_f, rock_s).astype(np.float32),
                    spawn=np.stack([sp[:, 0], sp[:, 1], yaw], 1).astype(np.float32), goals=goals,
                    name=name or default_name, body_id=b.id, marks=plan.marks,
-                   centerline=np.concatenate([path, floor[:, None]], 1).astype(np.float32))
+                   centerline=np.concatenate([path, floor[:, None]], 1).astype(np.float32),
+                   landing=np.asarray(sheer.landing, np.float32) if sheer else None, **place)
 
 
 # --------------------------------------------------------------------------- NASA LOLA
@@ -940,17 +1088,20 @@ def lola_world(site="Site01", cx=None, cy=None, n=512, seed=0, difficulty=0.4, n
                        grid_rot=float(-np.radians(lon)), horizon=far_horizon(z, cx, cy, pixel), body_id=celestial.id)
 
 
-KINDS = ("surface", "cave", "lola", "lola-cave", "deep-cave", "hub-cave", "cave-course")
+KINDS = ("surface", "cave", "lola", "lola-cave", "deep-cave", "hub-cave", "cave-course", "skylight-cave")
 
 
 def make_world(kind="surface", seed=0, difficulty=0.5, n=512, body=None, **kw) -> World:
     """kind is surface, cave, lola (real south pole ground), lola-cave, deep-cave (large single-opening sealed tube),
-    hub-cave (one long tunnel down to a great hall with four ways on), or cave-course (a compact obstacle course for training)."""
+    hub-cave (one long tunnel down to a great hall with four ways on), cave-course (a compact obstacle course for training), or
+    skylight-cave (a deep tube under a sheer collapse pit, with no way to drive in)."""
     if kind == "surface":
         return surface_world(seed, n, difficulty, body=body, **kw)
     if kind == "lola":
         return lola_world(seed=seed, n=n, difficulty=difficulty, body=body, **kw)
-    if kind in ("cave", "lola-cave", "deep-cave", "hub-cave", "cave-course"):
+    if kind in ("cave", "lola-cave", "deep-cave", "hub-cave", "cave-course", "skylight-cave"):
+        if kind == "skylight-cave":
+            kw.update(skylights=False, pit=True)
         if kind == "cave-course":
             kw.update(skylights=False, course=True)
         if kind == "hub-cave":

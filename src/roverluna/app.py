@@ -27,7 +27,7 @@ VIEW_MS = 24.0  # time to aim for per ray-traced frame
 PANEL = 400 / 720  # width of the side panel for each unit of window height
 UI = 810  # window height that sizes in this file are given for
 
-PLACES = [("cave", "Lava tube"), ("hub-cave", "The great hub"), ("deep-cave", "Deep cave"), ("lola-cave", "Cave at the south pole"), ("surface", "Open ground"), ("lola", "South pole ground")]
+PLACES = [("cave", "Lava tube"), ("hub-cave", "The great hub"), ("deep-cave", "Deep cave"), ("skylight-cave", "Skylight pit"), ("lola-cave", "Cave at the south pole"), ("surface", "Open ground"), ("lola", "South pole ground")]
 SIZES = [(48, "48 m"), (64, "64 m"), (96, "96 m"), (128, "128 m")]
 GROUND = [(0.15, "Smooth"), (0.4, "Uneven"), (0.7, "Rough"), (1.0, "Broken")]
 CREW = [(k, f"{k} roverling{'s' * (k > 1)}") for k in (1, 2, 3, 4)]
@@ -129,7 +129,7 @@ class Cave:
             self.renderer = Renderer([], w, body=self.body)
         self.sun = direction(np.degrees(self.start[2]) + 140, 12.0)
         self.tube = (w.hole < 0.5) & (w.C - w.F > 0.5)
-        self.views = ["From above", "On the ground"] if c is None else ["The way in", "Inside"] + ["The hub"] * bool(w.marks) + ["From above"]
+        self.views = ["From above", "On the ground"] if c is None else ["The way in"] + ["The pit"] * (w.landing is not None) + ["Inside"] + ["The hub"] * bool(w.marks) + ["From above"]
         self.map = self._map()
         self.facts = f"{w.size:.0f} m wide"
         if c is not None:
@@ -181,6 +181,18 @@ class Cave:
             s = min(t * 2.5 % (reach + 4.0), reach)
             at = lambda q: np.array([np.interp(q, self.along, self.path[:, k]) for k in range(3)])
             eye, target, lamp, fov = at(s), at(s + 4.0) - [0, 0, 0.25], 1500.0, 85.0
+        elif w.landing is not None and view in ("The way in", "The pit"):
+            y, x = np.nonzero(w.hole > 0.5)
+            c, r, top = np.array([x.mean(), y.mean()]) * w.res, np.sqrt(len(x) / np.pi) * w.res, float(w.S[y, x].mean())
+            a = self.start[2] + np.pi + 0.8 * np.sin(0.1 * t)
+            # Over the rim, or from the floor up to the sky.
+            if view == "The way in":
+                eye, target = np.array([c[0] + 1.8 * r * np.cos(a), c[1] + 1.8 * r * np.sin(a), top + 1.4 * r]), np.array([*c, top - 0.6 * r])
+            else:
+                eye = np.array([*w.landing, self._ground(*w.landing) + 1.3])
+                target = np.array([*(c - 0.6 * r * np.array([np.cos(a), np.sin(a)])), eye[2] + 5.0])
+                fov = 85.0
+            lamp = 6000.0
         elif view == "The hub":
             x, y = w.marks[0][1:]
             z = float(w.F[int(y / w.res), int(x / w.res)])

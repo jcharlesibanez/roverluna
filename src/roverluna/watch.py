@@ -26,6 +26,7 @@ HELP = [
 ]
 REPLAY_HELP = [h for h in HELP if h[0] != "N"][:-3] + ["M  hide messages", "Left / Right  skip 10 s", "H  hide this", "Esc  back"]
 RIDE_HELP = ["WASD  drive", "Drag  look around", "Scroll  zoom", "+ / -  speed of time", "Space  pause", "O  view from above", "Bksp  back to the start", "H  hide this", "Esc  back"]
+PIT_HELP = ["P  look into the pit"]  # only where there is a sheer pit
 SPEEDS = [1, 2, 4, 6, 8]
 SHOT_S = 10.0
 
@@ -54,7 +55,7 @@ class Show:
         self.body = resolve_body(body)
         self.n, self.coordinate, self.charge, self.sun_elevation, self.cave_only, self.directives = n_roverlings, coordinate, charge, sun_elevation, cave_only, directives
         self.speed, self.paused = speed, False
-        self.focus, self.mode = 0, "auto"  # auto, follow or above
+        self.focus, self.mode = 0, "auto"  # auto, follow, above or pit
         self.wants_new = False
         self.az, self.el, self.dist = 0.5, 0.35, 1.0
         self.load(seed, site)
@@ -75,7 +76,23 @@ class Show:
                                           sun_elevation=self.sun_elevation, body=self.body.to_dict()))
         self.tape.notes = self.mission.notes.events
         self.tape.add(self.now, self.seen)
+        self._with_pit()
         self._reset_camera()
+
+    def _with_pit(self, more=()):
+        """Offer the keys for a sheer pit, if the world has one."""
+        self.help = type(self).help
+        if self.world.landing is not None:
+            self.help = [*self.help[:-2], *PIT_HELP, *more, *self.help[-2:]]
+
+    def _over_pit(self):
+        """A place to look down into the pit from, and what to look at."""
+        w = self.world
+        y, x = np.nonzero(w.hole > 0.5)
+        c, r, top = np.array([x.mean(), y.mean()]) * w.res, np.sqrt(len(x) / np.pi) * w.res, float(w.S[y, x].mean())
+        a, far = self.az + np.pi, r * self.dist
+        eye = np.array([c[0] + 1.3 * far * np.cos(a), c[1] + 1.3 * far * np.sin(a), top + 2.0 + 1.5 * far])
+        return eye, np.array([*c, top - 0.9 * r])
 
     def _reset_camera(self):
         self.heading, self.cam, self.last_focus, self.shot_t, self.shot = None, None, None, 0.0, 0
@@ -127,11 +144,13 @@ class Show:
                 self.focus = pick_shot(b, self.shot, self.focus)
         who = self.focus
         small = self.scene.specs[who].kind == "roverling"
-        cut = (who, self.mode == "above") != self.last_focus
-        self.last_focus = (who, self.mode == "above")
+        seat = (who, self.mode if self.mode in ("above", "pit") else None)
+        cut, self.last_focus, lamp = seat != self.last_focus, seat, 0.0
         if self.mode == "above":
             c = self.world.size / 2
             eye, look, up, fov = np.array([c, c, self.world.S.max() + self.world.size * 0.95 * self.dist]), np.array([c, c, 0.0]), (0, 1, 0), 58.0
+        elif self.mode == "pit":
+            (eye, look), up, fov, lamp = self._over_pit(), (0, 0, 1), 65.0, 6000.0  # sunlight seldom gets to the bottom
         else:
             yaw = b["yaw"][who]
             turn = 0.0 if cut or self.heading is None else np.angle(np.exp(1j * (yaw - self.heading)))
@@ -148,7 +167,7 @@ class Show:
             if np.linalg.norm(eye - look) < 0.35:
                 eye = look + np.array([-0.3 * np.cos(yaw), -0.3 * np.sin(yaw), 0.35])
             self.cam = (eye, look, pos[who].copy())
-        return self.renderer(qpos, eye, look, self.sun, self.lamps(b), size, fov, spp, up=up, cut=cut)
+        return self.renderer(qpos, eye, look, self.sun, self.lamps(b), size, fov, spp, up=up, cut=cut, torch=lamp)
 
     def lamps(self, row):
         return lamps_on(row)
@@ -179,6 +198,8 @@ class Show:
             self.mode, self.shot_t = "auto", SHOT_S
         elif name == "o":
             self.mode, self.dist = ("above", 1.0) if self.mode != "above" else ("follow", 1.0)
+        elif name == "p" and self.world.landing is not None:
+            self.mode, self.dist = ("pit", 1.0) if self.mode != "pit" else ("follow", 1.0)
         elif name == "space":
             self.paused = not self.paused
         elif name in ("up", "+", "="):
@@ -213,6 +234,7 @@ class Replay(Show):
         self.focus, self.mode = 0, "auto"
         self.az, self.el, self.dist = 0.5, 0.35, 1.0
         self.times = np.array([r["t"] for r in self.rows])
+        self._with_pit()
         self._reset_camera()
         self.seek(0.0)
 
@@ -271,10 +293,11 @@ class Ride(Show):
         self.sim = Sim(self.scene, [self.world], 1, body=self.body)
         self.start = torch.as_tensor(np.asarray(start, np.float32)).reshape(1, 3)
         self.renderer, self.panel, self.tape = Renderer(self.scene, self.world, body=self.body), None, None
+        self._with_pit(["L  go to the floor of the pit"])
         self._restart()
 
-    def _restart(self):
-        self.sim.reset([0], [0], self.start)
+    def _restart(self, at=None):
+        self.sim.reset([0], [0], self.start if at is None else at)
         self.ticks = 0
         self.now = self.before = self._look()
         self.clock = self.now["t"]
@@ -335,6 +358,10 @@ class Ride(Show):
             self.paused = not self.paused
         elif name == "o":
             self.mode, self.dist = ("above", 1.0) if self.mode != "above" else ("follow", 1.0)
+        elif name == "p" and self.world.landing is not None:
+            self.mode, self.dist = ("pit", 1.0) if self.mode != "pit" else ("follow", 1.0)
+        elif name == "l" and self.world.landing is not None:
+            self._restart(torch.tensor([[*self.world.landing.tolist(), float(self.start[0, 2])]]))
         elif name == "backspace":
             self._restart()
         else:

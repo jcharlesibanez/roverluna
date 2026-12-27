@@ -41,6 +41,12 @@ whether each was received (M hides them). The sentences come from fixed template
 four ways on. The Well goes down to the deepest point, about 25 m underground. The Narrows squeeze through to a hidden chamber. The
 Gallery is broad, with pillars. The Balcony is the longest, and climbs back up. The cave number turns, mirrors and bends it.
 
+**The skylight pit** (`skylight-cave`, 48 m or larger) is a deep lava tube under a sheer collapse pit. Wheels cannot get in, and the
+roverlings have no thrusters yet, so a mission here surveys the ground around the pit and keeps 2.5 m back from the rim. To see the cave,
+choose to drive a roverling yourself: `L` puts it on the floor of the pit and `P` looks in from above. You can also drive over the rim.
+Passages have steps and boulder dams 1.5 to 3 m high, for trying out thrusters later. The share explored counts the cave too, as ground
+that could be reached with hops of up to 3.2 m.
+
 A short speech bubble follows the scout that makes a terrain observation for 12 simulated seconds. The terminal sidebar retains the latest three findings. Live surveys and the 3D watch window save timestamped field logs under `runs/observations/`. Each line identifies the team and scout, estimated position in metres, label and supporting measurements. The `mission --report` JSON includes `summary.observations`. Study replays let you jump to observations from the event list.
 
 Every second the detector checks levelled LiDAR returns for slope, roughness and raised rims. On the lower map layer it also checks elevated returns, opposing wall distances and openings for cave passages, narrow sections, wide chambers and possible junctions. Labels are geometric estimates. Confirmation takes two consecutive scans and matching features within 8 m are suppressed per team. The offline browser planner uses local elevation samples inside its surface scan, lists findings under **Observations** and exports them in `preview.observations`.
@@ -64,7 +70,7 @@ roverluna evaluate                       # score the policy on maps it has never
 roverluna train --task frontier --minutes 14  # train a cave driver
 ```
 
-`--terrain` is `cave`, `hub-cave`, `deep-cave`, `surface`, `lola` (NASA south pole) or `lola-cave`, and `--size` goes up to 128 m, the default.
+`--terrain` is `cave`, `hub-cave`, `deep-cave`, `skylight-cave`, `surface`, `lola` (NASA south pole) or `lola-cave`, and `--size` goes up to 128 m, the default.
 The first use of NASA terrain downloads a 40 MB elevation map. Every command has `--help`.
 
 ### Compare engineering designs
@@ -175,6 +181,7 @@ surface above it count separately. It uses the simulator's true terrain, which t
 | Rocks | Angular and half buried. Small ones far outnumber large ones, and most lie around fresh craters |
 | Caves | Winding lava tubes, wider than high, with side passages, loops around pillars, ledges, ripples and rubble heaps |
 | Pits | A slumped pit with a ramp as the way in, and skylights with a funnel of soil above a cliff |
+| Skylight pit | A sheer hole 8 to 16 m wide and 12 to 25 m deep above a tube, with a heap of fallen roof on its floor. No way to drive in |
 | Wheels and soil | Bekker pressure, Janosi-Hanamoto shear and slip-sinkage on 26 points per wheel, at 250 Hz |
 | Sunlight | Real Sun position by date and place, ray-traced shadows, the distant skyline, one bounce of reflected light |
 | Energy | Solar panels, battery, motors, computer, lidar, lamps and heaters, for each robot |

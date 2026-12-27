@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 
 from . import field
-from .field import Terrain, ground, hemisphere, march, sun_visible, surface_normal
+from .field import Terrain, cell, ground, hemisphere, march, sun_visible, surface_normal
 from .robots import Scene
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
@@ -251,6 +251,10 @@ def camera_kernel(t: Terrain, b: Bodies, m: int, eye: wp.vec3, right: wp.vec3, u
             n = wp.normalize(n + bump * (0.28 * fade))
             tone = albedo * (1.0 + 0.16 * f1 + 0.22 * f2 * fade)
             rock = ground(t, m, p)[2]
+            if t.sheer[m] != 0 and wp.abs(n[2]) < 0.35 and cell(t, m, p[0], p[1])[3] >= 1.5:
+                # The wall of a pit shows the lava flows that it cuts through.
+                rock = 1.0
+                tone *= 1.0 + 0.5 * wp.noise(st, wp.vec3(p[0] * 0.12, p[1] * 0.12, p[2] * 1.3)) + 0.3 * wp.noise(st, wp.vec3(p[0] * 0.5, p[1] * 0.5, p[2] * 5.0))
             if rock > 0.5:
                 color = wp.vec3(tone * rock_rgb[0], tone * rock_rgb[1], tone * rock_rgb[2])
             else:
