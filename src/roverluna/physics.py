@@ -308,7 +308,7 @@ class Sim:
         envs = torch.as_tensor(envs, device=self.tdev)
         map_id = torch.as_tensor(map_id, device=self.tdev)
         pose = torch.as_tensor(pose, device=self.tdev, dtype=torch.float32)
-        under = torch.ones(len(envs), dtype=torch.bool, device=self.tdev) if under is None else under
+        under = torch.ones(len(envs), dtype=torch.bool, device=self.tdev) if under is None else torch.as_tensor(under, device=self.tdev)
         self.map_id[envs] = map_id.int()
         q = self.qpos0.repeat(len(envs), 1)
         s = self.scene.specs[0]
@@ -316,7 +316,10 @@ class Sim:
         cs, sn = torch.cos(yaw), torch.sin(yaw)
         hb, ht = s.wheelbase / 2, s.track / 2
         hs = [self.heights(map_id, x + cs * a - sn * b, y + sn * a + cs * b, under) for a, b in ((hb, ht), (hb, -ht), (-hb, ht), (-hb, -ht))]
-        fl, fr, rl, rr = hs
+        # Near the side of a tube the roof is too low to count as open, and a wheel there would get the height of the surface
+        # above. No wheel can be a metre from the ground under the chassis, so such a wheel stands level with it.
+        mid = self.heights(map_id, x, y, under)
+        fl, fr, rl, rr = (torch.where(under & ((h - mid).abs() > 1.0), mid, h) for h in hs)
         pitch = torch.atan2((rl + rr - fl - fr) / 2, torch.full_like(x, 2 * hb))
         roll = torch.atan2((fl + rl - fr - rr) / 2, torch.full_like(x, 2 * ht))
         quat = quat_mul(quat_mul(axis_quat(2, yaw), axis_quat(1, pitch)), axis_quat(0, roll))

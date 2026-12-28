@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -10,12 +11,20 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from .env import CROP, FRONTIER_KINDS, N_EXPLORE, NAV_CAVE_KINDS, RoverlingEnv, make_maps
+from .env import CROP, FRONTIER_KINDS, N_EXPLORE, NAV_CAVE_KINDS, ORDINARY, RoverlingEnv, make_maps
 from .mapping import pursue
 from .sensors import ELEV, MAX_V, MAX_W, N_AZ, N_BEAMS, N_FEATURES, N_MODE, N_PROPRIO, SKETCH_CH, SKETCH_N, alpha_from_features
 
 OVERSHOOT = 2.0  # cost of a residual policy asking for more than the action limits
 FAILS = ("tipped", "stuck", "out", "dead", "broken")
+QUIETEST, LOUDEST = -2.5, 0.0  # limits of log_std, the exploration noise, which training keeps to with limit_noise
+# A residual policy settles on the quietest noise allowed. It needs enough to find out what braking or turning harder does:
+# 0.10 m/s and 0.16 rad/s.
+RESIDUAL_QUIETEST = (-1.6, -2.0)
+BRAKE_GRIP = 4.0  # how sharply the brake of a residual policy closes. At 0 it is fully open, at 1 half closed, and at 2 it holds 98 %
+RISK_S = 3.0  # s, how far ahead the tip risk looks
+RISK_WEIGHT = 10.0  # of its loss. Falls are so rare that the GRU would hardly notice at 1. This gives it about a sixth of the say
+RESIDUAL_TIP_PENALTY = 60.0  # five times what plain navigation pays. Losing a roverling costs a mission far more than a slow descent
 
 
 class RingConv(nn.Module):
@@ -39,13 +48,20 @@ class Policy(nn.Module):
     A residual policy drives with a frozen feedforward navigation network, `base`, and adds a small correction from a GRU:
     action = base(x) + limit * tanh(actor(h)). It reads only the fast navigation features. The correction starts at zero,
     so an untrained residual policy drives exactly like its base.
+
+    With `brakes` (Atlas-2), the same GRU also has a brake, which scales the corrected speed down as far as a standstill, and
+    says how likely the roverling is to tip over soon. Only the brake acts on the wheels. The tip risk is there to teach the GRU
+    what a fall looks like in advance, and for people to watch. The brake starts fully open.
     """
 
-    def __init__(self, explore=False, hidden=256, recurrent=False, frontier=False, blend=None, residual=False, limit=0.25, base_hidden=256):
+    def __init__(self, explore=False, hidden=256, recurrent=False, frontier=False, blend=None, residual=False, limit=0.25, base_hidden=256, brakes=False):
         super().__init__()
         if residual and (frontier or explore or blend):
             raise ValueError("A residual policy corrects a plain navigation driver, not a frontier, explore or blended one")
+        if brakes and not residual:
+            raise ValueError("Only a residual policy has brakes")
         recurrent = recurrent or residual
+        self.brakes = brakes
         self.residual, self.limit, self.base_hidden = residual, limit, base_hidden
         self.frontier = frontier
         self.blend = frontier if blend is None else blend
@@ -82,6 +98,12 @@ class Policy(nn.Module):
             nn.init.zeros_(self.actor[-1].weight)
             nn.init.constant_(self.log_std, -2.0)
             self.base = Policy(hidden=base_hidden).requires_grad_(False)
+        self.brake = self.risk = None
+        if brakes:
+            self.brake, self.risk = head(1), head(1)
+            for last, start in ((self.brake[-1], 0.0), (self.risk[-1], -5.0)):  # open, and about 1 % of risk
+                nn.init.zeros_(last.weight)
+                nn.init.constant_(last.bias, start)
         self._state = None
 
     @classmethod
@@ -94,6 +116,15 @@ class Policy(nn.Module):
         pi.enc_a.load_state_dict(base.enc_a.state_dict())
         pi.enc_c.load_state_dict(base.enc_c.state_dict())
         return pi
+
+    def with_brakes(self):
+        """This residual policy with a brake and a tip risk added. Until they learn something, it drives exactly as before."""
+        if self.brakes:
+            return self
+        pi = Policy(hidden=self.hidden, residual=True, limit=self.limit, base_hidden=self.base_hidden, brakes=True).to(self.log_std.device)
+        missing, extra = pi.load_state_dict(self.state_dict(), strict=False)
+        assert not extra and all(k.startswith(("brake.", "risk.")) for k in missing)
+        return pi.train(self.training)
 
     def reset_state(self, mask=None):
         """Reset internal recurrent state for all envs (mask=None), a boolean mask, or integer indices."""
@@ -134,6 +165,18 @@ class Policy(nn.Module):
         """What the GRU of a residual policy adds to the action of its base."""
         return self.limit * torch.tanh(self.actor(h))
 
+    def let_through(self, h):
+        """The share of the speed that the brake lets through, (n, 1): 1 when open and 0 when it holds the roverling still.
+
+        A sigmoid that starts near its upper end. Unlike a clamp, it has a gradient even when fully open, so it can always learn.
+        """
+        grip = BRAKE_GRIP * self.brake(h)
+        return torch.sigmoid(BRAKE_GRIP - grip) / torch.sigmoid(torch.full_like(grip, BRAKE_GRIP))
+
+    def tip_risk(self, h):
+        """How likely the roverling is to tip over within the next few seconds, (n,). A fall counts for more the nearer it is."""
+        return torch.sigmoid(self.risk(h))[:, 0]
+
     def _mean(self, x, h):
         """The action that the network asks for, blended with cruising if this policy does that.
 
@@ -141,7 +184,8 @@ class Policy(nn.Module):
         mean would cut the gradient wherever the base already asks for full speed.
         """
         if self.residual:
-            return self.base(x) + self.correction(h)
+            mean = self.base(x) + self.correction(h)
+            return torch.cat([mean[:, :1] * self.let_through(h), mean[:, 1:]], 1) if self.brakes else mean
         if not self.blend:
             return self.actor(h)
         alpha = alpha_from_features(x)[:, None]
@@ -166,7 +210,7 @@ class Policy(nn.Module):
     def dist_step(self, x, h_a):
         h = self.gru_a(self._embed(x, self.enc_a, self.map_a), h_a)
         mean = self._mean(x, h)
-        return torch.distributions.Normal(mean, self.log_std.clamp(-2.5, 0.0).exp().expand_as(mean), validate_args=False), h
+        return torch.distributions.Normal(mean, self.log_std.exp().expand_as(mean), validate_args=False), h
 
     def value_step(self, x, h_c):
         h = self.gru_c(self._embed(x, self.enc_c, self.map_c), h_c)
@@ -176,7 +220,7 @@ class Policy(nn.Module):
         if self.recurrent:
             return self.dist_step(x, self.init_state(x.shape[0], x.device, x.dtype))[0]
         mean = self._mean(x, self._embed(x, self.enc_a, self.map_a))
-        return torch.distributions.Normal(mean, self.log_std.clamp(-2.5, 0.0).exp().expand_as(mean), validate_args=False)
+        return torch.distributions.Normal(mean, self.log_std.exp().expand_as(mean), validate_args=False)
 
     def value(self, x):
         if self.recurrent:
@@ -190,7 +234,7 @@ def save(policy, path, **meta):
     torch.save(
         dict(state=policy.state_dict(), explore=policy.explore, frontier=policy.frontier, recurrent=getattr(policy, "recurrent", False),
              hidden=getattr(policy, "hidden", 256), blend=policy.blend, residual=policy.residual, limit=policy.limit,
-             base_hidden=policy.base_hidden, meta=meta),
+             base_hidden=policy.base_hidden, brakes=policy.brakes, meta=meta),
         path,
     )
 
@@ -200,9 +244,40 @@ def load(path, device="cpu"):
     # Checkpoints from before the blend drove on the network alone, and still do.
     p = Policy(ck["explore"], hidden=ck.get("hidden", 256), recurrent=ck.get("recurrent", False), frontier=ck.get("frontier", False),
                blend=ck.get("blend", False), residual=ck.get("residual", False), limit=ck.get("limit", 0.25),
-               base_hidden=ck.get("base_hidden", 256)).to(device)
+               base_hidden=ck.get("base_hidden", 256), brakes=ck.get("brakes", False)).to(device)
     p.load_state_dict(ck["state"])
     return p.eval()
+
+
+@torch.no_grad()
+def limit_noise(policy, quietest=QUIETEST):
+    """Bring the parameter itself back within its limits. Clamping it where it is used gives it no gradient at or beyond a limit,
+    so noise that once came down there could never rise again."""
+    policy.log_std.copy_(policy.log_std.maximum(torch.as_tensor(quietest, dtype=policy.log_std.dtype, device=policy.log_std.device)).clamp(max=LOUDEST))
+
+
+def tip_targets(tipped, done, risk, after, gamma, lam):
+    """What the tip risk should have said at each step (T, n): 1 as a roverling tips over, fading by `gamma` per step before that.
+
+    Like the value, it falls back on its own forecast, `risk` and `after` the last step, because most rollouts end before it is
+    known what happens. Learning only from the falls that were seen would make every one of the last steps look dangerous.
+    """
+    out = torch.zeros_like(tipped)
+    following = after
+    for t in reversed(range(len(tipped))):
+        out[t] = tipped[t] + gamma * (1 - done[t]) * following
+        following = (1 - lam) * risk[t] + lam * out[t]
+    return out.clamp(0, 1)
+
+
+def before_a_fall(tipped, done, steps):
+    """The steps (T, n) from which a roverling tips over within `steps`, the fall itself included."""
+    out, left = torch.zeros_like(tipped), torch.zeros_like(tipped, dtype=torch.long)[0]
+    for t in reversed(range(len(tipped))):
+        left = torch.where(tipped[t], steps, torch.where(done[t] > 0, 0, left))
+        out[t] = left > 0
+        left = (left - 1).clamp(min=0)
+    return out
 
 
 def _init_policy(init, task, recurrent, dev, residual=False):
@@ -210,7 +285,7 @@ def _init_policy(init, task, recurrent, dev, residual=False):
         if task != "nav" or not init:
             raise ValueError("Residual training needs task='nav' and an initial navigation policy to correct")
         loaded = load(init, dev).train()
-        return loaded if loaded.residual else Policy.on_top_of(loaded).train()
+        return (loaded if loaded.residual else Policy.on_top_of(loaded)).with_brakes().train()
     if not init:
         return Policy(task == "explore", recurrent=recurrent, frontier=task == "frontier").to(dev)
     loaded = load(init, dev).train()
@@ -314,11 +389,12 @@ def _imitate_navigation(pi, teacher, env, updates):
 def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, seed=0, init=None,
           horizon=24, epochs=4, batches=6, gamma=0.99, lam=0.95, lr=5e-4, target_kl=0.012, ent=0.002, start_level=0.25, log_every=10,
           shielded=None, max_steps=None, recurrent=None, waypoint_mix=0.0, shield_penalty=None, energy_stress=False, hard_bank=None,
-          hard_share=0.35, map_seed=None, body=None, world_size=None, imitate_updates=0, residual=False):
+          hard_share=0.35, practice_share=None, tip_penalty=None, map_seed=None, body=None, world_size=None, imitate_updates=0, residual=False):
     """Train until the time is up. Saves the policy and a JSONL log under `out`.
 
-    With `residual`, the navigation policy at `init` stays frozen and a GRU learns to correct it (or, if `init` is already a
-    residual policy, its GRU goes on learning).
+    With `residual`, the navigation policy at `init` stays frozen and a GRU learns to correct it, to brake and to foresee
+    tip-overs. If `init` is already a residual policy, its GRU goes on learning, and gets a brake if it had none. `hard_share` of the roverlings start only from the mined cases in `hard_bank`,
+    and `practice_share` only beside the rover, on ramps and at drops (see practice.py).
     """
     from .bodies import resolve_body
 
@@ -333,6 +409,10 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
         shielded = float(frontier)
     if shield_penalty is None:
         shield_penalty = 0.08 if frontier else 0.
+    if practice_share is None:
+        practice_share = 0.25 if residual else 0.
+    if tip_penalty is None and residual:
+        tip_penalty = RESIDUAL_TIP_PENALTY
     bodies = [resolve_body(b) for b in body] if isinstance(body, (list, tuple)) else [resolve_body(body)]
     if len(bodies) > 1:
         # Multi-body domain training: cycle bodies cleanly in sequential stages sharing policy weights.
@@ -348,7 +428,7 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                 target_kl=target_kl, ent=ent, start_level=start_level if idx_b == 0 else min(1.0, start_level + 0.25),
                 log_every=log_every, shielded=shielded, max_steps=per_steps, recurrent=recurrent,
                 waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
-                hard_bank=hard_bank, hard_share=hard_share,
+                hard_bank=hard_bank, hard_share=hard_share, practice_share=practice_share, tip_penalty=tip_penalty,
                 map_seed=(None if map_seed is None else map_seed + idx_b * 100), body=b, world_size=world_size, imitate_updates=imitate_updates if idx_b == 0 else 0, residual=residual,
             )
             cur_init = stage_dir / "policy.pt"
@@ -381,7 +461,7 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
     env = RoverlingEnv(
         maps, diff, nenv, task, seed, episode_s=60 if task == "nav" else 100, shielded=shielded,
         waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
-        hard_bank=bank_entries or None, hard_share=hard_share, body=b,
+        hard_bank=bank_entries or None, hard_share=hard_share, practice_share=practice_share, tip_penalty=tip_penalty, body=b,
     )
     env.level = start_level
     env.reset()
@@ -392,7 +472,13 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
         if not (pi.frontier and pi.recurrent) or (teacher and (teacher.frontier or teacher.explore or teacher.recurrent)):
             raise ValueError("Imitation needs a recurrent frontier student and an optional feedforward navigation teacher")
         _imitate_navigation(pi, teacher, env, imitate_updates)
+    quietest = RESIDUAL_QUIETEST if residual else QUIETEST
+    limit_noise(pi, quietest)
     learned = [p for p in pi.parameters() if p.requires_grad]
+    # The critic of a residual policy gets gradients some sixty times larger than its actor, and more with a larger tip penalty.
+    # Clipped together, the critic would decide how much the actor learns. They share no weights, so clip them apart.
+    critic = [p for k, p in pi.named_parameters() if p.requires_grad and k.split(".")[0] in ("enc_c", "gru_c", "critic")]
+    clipped = [[p for p in learned if not any(p is c for c in critic)], critic] if residual else [learned]
     opt = torch.optim.Adam(learned, lr=lr, eps=1e-5)
     obs = env.observe()
     # Spread episode ends out, so resets do not all land on the same step.
@@ -400,14 +486,17 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
         env.steps[:] = torch.randint(env.max_steps, (nenv,), device=dev)
     buf = lambda *s: torch.zeros(horizon, nenv, *s, device=dev)
     O, A, L, R, D, V = buf(env.n_obs), buf(2), buf(), buf(), buf(), buf()
+    if residual:
+        T, K, gamma_tip = buf(), buf(), math.exp(-env.sim.control_dt / RISK_S)
     h_a = pi.init_state(nenv, dev) if pi.recurrent else None
     h_c = pi.init_state(nenv, dev) if pi.recurrent else None
+    ordinary = env.role == ORDINARY
     log = open(out / "log.jsonl", "w")
     t0, it, total, stats, ema = time.time(), 0, 0, defaultdict(float), None
     config = dict(
         body=b.id, kinds=list(kinds), task=task, seed=seed, nenv=nenv, n_maps=n_maps, map_seed=mseed, shielded=shielded,
         recurrent=pi.recurrent, lr=lr, target_kl=target_kl, waypoint_mix=waypoint_mix, shield_penalty=shield_penalty, energy_stress=energy_stress,
-        hard_cases=len(bank_entries), imitate_updates=imitate_updates, world_size=n * terrain_res,
+        hard_cases=len(bank_entries), hard_share=hard_share, practice_share=practice_share, tip_penalty=env.tip_penalty, imitate_updates=imitate_updates, world_size=n * terrain_res,
         teacher=("navigation" if init else "pursuit") if imitate_updates else None,
     )
     while (total < max_steps if max_steps is not None else time.time() - t0 < minutes * 60):
@@ -422,6 +511,8 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                     d, val = pi.dist(obs), pi.value(obs)
                 a = d.sample()
                 O[t], A[t], L[t], V[t] = obs, a, d.log_prob(a).sum(1), val
+                if residual:
+                    K[t] = pi.tip_risk(h_a)
                 obs, r, done, info = env.step(a)
                 tr = info["truncated"]
                 if tr.any() and "final_obs" in info:
@@ -431,12 +522,17 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                         fval = pi.value(info["final_obs"])
                     r = r + gamma * tr * fval
                 R[t], D[t] = r, done.float()
+                if residual:
+                    T[t] = info["tipped"].float()
+                    if tr.any() and "final_obs" in info:  # cut short, so go by what the network expects from there
+                        T[t] += gamma_tip * tr * pi.tip_risk(pi.dist_step(info["final_obs"], h_a)[1])
                 if pi.recurrent and done.any():
                     keep = (~done)[:, None].float()
                     h_a = h_a * keep
                     h_c = h_c * keep
                 for k in FAILS + ("reached",):
                     stats[k] += info[k].sum()
+                    stats["ordinary_" + k] += (info[k] & ordinary).sum()
                 if "shield_touched" in info:
                     stats["shield"] += info["shield_touched"].float().mean() / horizon / log_every
                 stats["reward"] += r.mean() / horizon / log_every
@@ -455,13 +551,15 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                 gae = delta + gamma * lam * (1 - D[t]) * gae
                 adv[t], nxt = gae, V[t]
             ret = adv + V
+            if residual:
+                risk = tip_targets(T, D, K, pi.tip_risk(pi.dist_step(obs, h_a)[1]), gamma_tip, lam)
         kls = []
         if pi.recurrent:
             norm_adv = (adv - adv.mean()) / (adv.std() + 1e-8)
             for _ in range(epochs):
                 for eidx in torch.randperm(nenv, device=dev).chunk(batches):
                     ha, hc = ha0[eidx], hc0[eidx]
-                    logps, ents, vals, over = [], [], [], 0.0
+                    logps, ents, vals, over, danger = [], [], [], 0.0, []
                     for t in range(horizon):
                         if t > 0:
                             keep = (1.0 - D[t - 1, eidx])[:, None]
@@ -473,6 +571,7 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                         vals.append(v)
                         if residual:
                             over = over + (d.mean - d.mean.clamp(-1, 1)).square().sum(1).mean() / horizon
+                            danger.append(pi.risk(ha)[:, 0])
                     lp = torch.stack(logps)
                     v = torch.stack(vals)
                     ent_t = torch.stack(ents)
@@ -487,10 +586,14 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                     # Asking for more than full speed changes nothing, but it hides the driver from its own exploration
                     # noise. Without this cost the correction moves out there and can no longer learn to slow down.
                     loss = loss + OVERSHOOT * over
+                    if residual:
+                        loss = loss + RISK_WEIGHT * nn.functional.binary_cross_entropy_with_logits(torch.stack(danger), risk[:, eidx])
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(learned, 1.0)
+                    for part in clipped:
+                        nn.utils.clip_grad_norm_(part, 1.0)
                     opt.step()
+                    limit_noise(pi, quietest)
                     kls.append(((ratio - 1) - logratio).mean().detach())
         else:
             fo, fa, fl, fad, fr, fv = O.flatten(0, 1), A.flatten(0, 1), L.flatten(), adv.flatten(), ret.flatten(), V.flatten()
@@ -506,8 +609,10 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                     loss = loss + 0.5 * torch.maximum((v - fr[idx]) ** 2, (vclip - fr[idx]) ** 2).mean() - ent * d.entropy().sum(1).mean()
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(learned, 1.0)
+                    for part in clipped:
+                        nn.utils.clip_grad_norm_(part, 1.0)
                     opt.step()
+                    limit_noise(pi, quietest)
                     kls.append(((ratio - 1) - logratio).mean().detach())
         kl = float(torch.stack(kls[-batches:]).mean())
         for g in opt.param_groups:
@@ -525,6 +630,11 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
             fails = sum(s[k] for k in FAILS)
             tries = s["reached"] + fails
             rate = s["reached"] / max(tries, 1) if task == "nav" else 1 - fails / max(s["done"], 1)
+            if task == "nav" and env.has_cases:
+                # Difficult starts are meant to go wrong now and then, so they do not hold back the difficulty of the maps.
+                won, lost = s["ordinary_reached"], sum(s["ordinary_" + k] for k in FAILS)
+                case_rate = (s["reached"] - won) / max(tries - won - lost, 1)
+                rate = won / max(won + lost, 1) if ordinary.any() else rate
             ema = rate if ema is None else 0.6 * ema + 0.4 * rate
             progressing = not frontier or (s["exploring"] > 0 and s["floor"] / s["exploring"] > 0.025)
             if progressing and ema > (0.93 if task == "nav" else 0.85) and env.level < 1.0:
@@ -535,10 +645,17 @@ def train(out, kinds=None, task="frontier", minutes=10.0, nenv=None, n_maps=48, 
                        **{k: int(s[k]) for k in FAILS})
             if task == "nav":
                 row["goals_per_min"] = round(s["reached"] / (log_every * horizon * nenv * env.sim.control_dt / 60), 2)
+                if env.has_cases:
+                    row["case_success"], row["case_tipped"] = round(case_rate, 4), int(s["tipped"] - s["ordinary_tipped"])
                 if residual:
                     with torch.no_grad():
-                        push = pi.correction(h_a)
+                        push, brake = pi.correction(h_a), 1 - pi.let_through(h_a)[:, 0]
                     row["push"] = [round(v, 3) for v in push.abs().mean(0).tolist()]  # speed, turn
+                    # Means over the ordinary and the difficult starts. A good driver only brakes in difficult places.
+                    row["brake"] = [round(float(brake[who].mean()), 3) if who.any() else None for who in (ordinary, ~ordinary)]
+                    # What it foresaw on average, and in the last seconds before a tip-over. Only the last rollout counts here.
+                    doomed = before_a_fall(T >= 1, D, round(RISK_S / env.sim.control_dt))
+                    row["risk"] = [round(float(K.mean()), 4), round(float(K[doomed].mean()), 4) if doomed.any() else None]
                     row["lr"] = float(f"{opt.param_groups[0]['lr']:.2g}")
             elif frontier:
                 row["expansion_m2_min"] = round(60 * s["floor"] / max(1., s["exploring"] * env.sim.control_dt), 2)

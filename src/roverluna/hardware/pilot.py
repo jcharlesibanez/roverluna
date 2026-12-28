@@ -23,7 +23,8 @@ class _RecurrentONNX(torch.nn.Module):
         self.policy = policy
 
     def forward(self, features, state):
-        return self.policy.step(features, state)
+        action, state = self.policy.step(features, state)
+        return (action, state, self.policy.tip_risk(state)) if self.policy.brakes else (action, state)
 
 
 def export_onnx(policy, path):
@@ -39,7 +40,7 @@ def export_onnx(policy, path):
         h = torch.zeros(1, policy.hidden)
         torch.onnx.export(
             wrapper, (torch.zeros(1, n), h), str(path),
-            input_names=["features", "state"], output_names=["action", "next_state"],
+            input_names=["features", "state"], output_names=["action", "next_state"] + ["tip_risk"] * policy.brakes,
             dynamo=True, external_data=False, verbose=False,
         )
     else:
@@ -65,6 +66,7 @@ class Pilot:
         self.shield = SafetyShield((1,), self.dirs, self.mount, robot.period)
         self.last = torch.zeros(1, 2)
         self.cmd = np.zeros(2)
+        self.tip_risk = None  # how likely the driver thinks it is to tip over soon, if it says so. Nothing acts on this
         self.missed = 0
         self.frontier = int(self.net.get_inputs()[0].shape[-1]) == N_FRONTIER_FEATURES
         self.map = LidarMap(1, 64., "cpu") if self.frontier else None
@@ -79,7 +81,7 @@ class Pilot:
         self.state = np.zeros(self.state_shape, dtype=np.float32) if self.state_shape is not None else None
 
     def reset_state(self):
-        self.alpha_ema, self.prev_xy = torch.zeros(1), None
+        self.alpha_ema, self.prev_xy, self.tip_risk = torch.zeros(1), None, None
         if self.state_shape is not None:
             self.state = np.zeros(self.state_shape, dtype=np.float32)
 
@@ -160,7 +162,8 @@ class Pilot:
         else:
             x = torch.nan_to_num(features(f, goal, self.last, self.dirs, self.mount)).clamp(-5, 5)
         if self.state is not None:
-            raw, self.state = self.net.run(None, {"features": x.numpy(), "state": self.state})
+            raw, self.state, *more = self.net.run(None, {"features": x.numpy(), "state": self.state})
+            self.tip_risk = float(more[0][0]) if more else None
             a = np.clip(raw, -1, 1)
         else:
             a = np.clip(self.net.run(None, {"features": x.numpy()})[0], -1, 1)

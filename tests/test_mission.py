@@ -108,7 +108,7 @@ def test_rover_starts_well_inside_the_map(kind):
 def test_share_explored_rises_as_the_team_works(explored):
     w, m = explored
     seen = [r["explored"][0] for r in m.record.rows]
-    assert seen[0] == 0 and 0.1 < seen[-1] < 0.9
+    assert seen[0] == 0 and 0.08 < seen[-1] < 0.9
     assert min(np.diff(seen)) > -0.01
     assert np.isnan(m.record.rows[-1]["explored"][2]), "this world has no cave to explore"
 

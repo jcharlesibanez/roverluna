@@ -30,7 +30,7 @@ roverluna
 **Diagnosis.** Press D while you watch a run, live or recorded, to see why the roverlings do what they do. The 3D view moves to the
 left half. The right half shows the real cave with what has truly been scanned, and the map that each roverling believes. Click a
 roverling, or press its number, for its map beside the real cave around it: lidar hits, route, waypoint and target are drawn on both,
-so a waypoint that lies inside rock shows up at once. Point at a cell of its map to read why it counts as a wall, and scroll to zoom.
+so a waypoint that lies inside rock shows up at once. The first graph compares the error of odometry alone with the matched position. Point at a cell of its map to read why it counts as a wall, and scroll to zoom.
 Below are graphs of the last two minutes and every value the roverling worked with. The comma and full stop keys pause and move one
 step of 0.2 seconds back or on (a live run can only go on).
 
@@ -208,6 +208,12 @@ They follow the shared ramp, then rank openings by width, evidence of continuati
 Failed probes are shared at the next radio exchange. A temporary block expires after 30 seconds and repeated
 failures double that delay. Confirmed hazards remain blocked.
 
+Odometry drifts, by about 1.5% of the distance and 1.4° a minute, so each scout corrects its position and heading before it adds
+a scan to its map (`localize.py`). Every 12 cm it finds the small shift and turn that make the new scan fit the ground and walls
+scanned before. Scouts in radio contact swap those scans and match against each other's, which keeps their maps lined up. Some error
+still builds up on new ground, and stops growing on ground that is mapped already. `Mission(localize=False)` turns this off. The
+driving policies are trained without it.
+
 The rover coordinates the connected team. A group behind rock elects a local leader using battery surplus,
 temperature and radio links. Every two seconds, or after a change in contact or progress, the leader splits
 scouts among branches using travel distances on the shared map. Each scout remembers its branch and up to
@@ -240,21 +246,34 @@ The hub needs at least 96 m. Smaller maps substitute a deep cave, as do offline 
 
 A residual driver keeps an installed feedforward driver frozen and trains a small recurrent network to correct
 it by at most ±0.25 per command. It uses only the 593 navigation features, and trains on the fast `nav` task with
-thousands of roverlings at once:
+thousands of roverlings at once. Residual drivers trained from now on (Atlas-2) also have a brake that can slow them to a
+standstill, and a forecast of tipping over within the next few seconds. Nothing acts on the forecast. It teaches the network
+to notice drops, and the diagnosis view shows it. Starting from Atlas-1 (`policies/nav.pt`) adds both to it, and it drives
+exactly as before until it learns to use them. Tipping over costs 60 in this training (`--tip-penalty`).
 
 ```bash
 roverluna train --task nav --residual --init policies/nav.pt --envs 2048 --batches 8 --steps 12000000 \
   --shielded 1 --shield-penalty 0.08 --waypoint-mix 0.5 --energy-stress --out runs/residual
 roverluna improve --task nav --residual --candidate-init runs/residual/policy.pt --envs 2048 --workers 6 \
-  --gate-worlds 16 --world-size 96 --energy-stress --skip-explorer --out runs/residual-gate
+  --gate-worlds 32 --world-size 96 --energy-stress --skip-explorer --out runs/residual-gate
 ```
 
 `--workers` flies that many missions side by side.
 
+A quarter of the roverlings in residual training start only where missions go wrong: beside the parked rover, on the entrance
+ramp, and at edges that drop 15 to 28 cm (`--practice` changes that share). In `improve`, another quarter repeats failures mined
+from missions. Each of these starts comes with a short route of goals and ends with it. `case_success` and `case_tipped` in
+`log.jsonl` count them apart from the ordinary starts. `brake` gives the average braking on ordinary and on difficult starts,
+and `risk` the average forecast and the one just before a tip-over. If the second number of each does not rise above the
+first, the driver is not learning to brake. Shield interventions only cost reward when the ground caused them, not
+when the shield merely limits the acceleration.
+
 Improvement compares policies on identical held-out terrain seeds. It rewards passable square metres received
 by the rover, cave expansion per active minute and surface returns. It penalizes stagnation, unproductive
 motion, shield interventions and motor energy per square metre. The simulator's reachable-area percentages
-are for observers only. Promotion also checks tip rate, mobility and return rate. Inspect `progress.md`,
+are for observers only. Promotion also checks tip rate, mobility and return rate. The same driver scores some 13 points
+apart on one world from run to run, so a gain must be 80 % sure, and safety counts as worse when that is 90 % sure or the
+loss is large. A result that is too close to call is flown on twice as many worlds. Inspect `progress.md`,
 `ledger.jsonl` and each generation's `gate.json`. Reusing an output directory resumes its champion and
 failure bank. Add `--publish` to install a promoted checkpoint, ONNX model and explorer settings under
 `policies/`. The [frontier validation report](reports/frontier-validation.md) covers paired missions,
@@ -320,7 +339,8 @@ Before driving real hardware:
 - Tubes are about 3 to 9 m wide, sized for the robots. Those on the Moon are thought to be far larger.
 - Roverlings see other robots as spheres and push apart gently. They do not collide in detail.
 - Roverlings recharge beside the rover, but are not lifted back on board.
-- Pose is modelled as lidar odometry with about 1.5% drift. Real software must provide that estimate.
+- Odometry is the true movement with added drift of distance and heading. Slipping wheels do not add to it.
+- Scan matching runs in missions only. The code in `hardware/` does not use it yet.
 
 ## Tests
 

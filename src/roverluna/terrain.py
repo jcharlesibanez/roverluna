@@ -259,6 +259,7 @@ def surface_world(seed=0, n=512, difficulty=0.5, name=None, body=None) -> World:
 # --------------------------------------------------------------------------- caves
 
 STRIDE = 0.5  # m between points of a passage
+WALL_ROOM = 0.5  # m from a start or goal point to the nearest rock wall or low roof. Closer than 0.3 m, a wheel starts inside it
 
 
 def _smooth_noise(rng, k, scale, amount):
@@ -1001,6 +1002,7 @@ def cave_world(seed=0, n=512, difficulty=0.5, name=None, inset=6.0, ground="surf
     S, C = (np.where(lip, v[near[0], near[1]], v) for v in (S, C))
 
     inner = tube & ~hole & (C - F > 1.2)
+    inner &= distance_transform_edt(hole | (tube & (C - F > 0.6))) * RES >= WALL_ROOM
     goals = np.stack(_safe_points(F, RES, rng, 512, max_slope=11, margin=3.0, clearance=0.4, mask=inner), 1).astype(np.float32)
     # Roverlings start inside the tube mouth, on the ramp, or deeper in, for training variety.
     i = rng.integers(k + int(0.45 * sheer.radius / STRIDE) if sheer else max(k - 8, 2), max(m - 6, k), 256)

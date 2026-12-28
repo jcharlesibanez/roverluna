@@ -22,6 +22,22 @@ def test_free_fall_matches_half_g_t_squared():
     assert z0 - float(s.pose()[0][0, 0, 2]) == pytest.approx(0.5 * G * t * t, rel=0.01)
 
 
+def test_start_beside_a_tube_wall_stands_on_the_tube_floor():
+    """A wheel under the low edge of the roof must not get the height of the surface above."""
+    w = plane()
+    w.F[:], w.C[:] = -6.0, -6.0
+    w.C[230:251] = -4.0  # a tube along x whose roof comes down at y = 25
+    s = Sim(build_scene(False, 1), [w], 2)
+    e = torch.arange(2)
+    at = torch.tensor([[25.0, 24.85, 0.0], [25.0, 24.85, 1.2]])
+    s.reset(e, torch.zeros(2, dtype=torch.long), at)
+    p, q = s.pose()
+    up = quat_rotate(q[:, 0], torch.tensor([[0.0, 0, 1]] * 2, device=s.tdev))
+    assert (up[:, 2] > 0.99).all() and ((p[:, 0, 2] + 6.0) < 0.4).all()
+    s.reset(e, torch.zeros(2, dtype=torch.long), at, under=torch.zeros(2, dtype=torch.bool, device=s.tdev))
+    assert (s.pose()[0][:, 0, 2] > 0).all(), "the same place on the surface"
+
+
 @pytest.mark.parametrize("rover", [False, True])
 def test_wheels_carry_the_weight(drive, rover):
     s, _, _ = drive([plane()], [0.0, 0.0], 1.0, rover)

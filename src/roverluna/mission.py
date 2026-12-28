@@ -14,13 +14,14 @@ from .coverage import MissionObserver
 from .design import Design
 from .directives import DirectiveController, MissionDirectives, PolicyKnobs
 from .mapping import BIG, RES, ExplorerConfig, TwoLevelMap, adaptive_lookahead, extract_local_sketch, pursue, terrain_caution_alpha, travel_cost
+from .localize import Localizer
 from .network import network
 from .observations import FieldNotes
 from .physics import Sim, quat_rotate, yaw_of
 from .power import PowerSystem
 from .robots import build_scene
 from .safety import SafetyShield, must_return
-from .sensors import MAX_V, MAX_W, Onboard, alpha_from_features, features, frontier_features, goal_vector, onboard_slip
+from .sensors import MAX_V, MAX_W, Onboard, SensorFrame, alpha_from_features, features, frontier_features, goal_vector, onboard_slip
 from .sites import mission_world  # noqa: F401
 from .terrain import World
 
@@ -73,7 +74,8 @@ class Mission:
     """Runs `nenv` copies of a mission at once, one per world, each with its own rover and roverlings."""
 
     def __init__(self, worlds, starts, policy, n_roverlings=4, coordinate=True, sun=None, soc=1.0, seed=0, record=False, drive_out=3.0, depth_w=None,
-                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None, body=None, observe=True):
+                 design=None, deadline_s=float("inf"), explorer=None, cave_only=None, focus_mask=None, directives=None, body=None, observe=True, localize=True):
+        """With localize, scouts correct their odometry by matching lidar scans. Without it, they trust it as it drifts."""
         self.design = design or Design(strategy="shared" if coordinate else "independent")
         self.body = resolve_body(body if body is not None else getattr(worlds[0], "body_id", "moon"))
         self.explorer = explorer or ExplorerConfig.published()
@@ -95,6 +97,7 @@ class Mission:
         if self.policy is not None and hasattr(self.policy, "reset_state"):
             self.policy.reset_state()
         self.policy_state = None
+        self.brake = self.tip_risk = None  # what a driver with a brake does with it, and how likely it thinks a fall is. For people watching
         self.world = worlds[0]
         self.sim = Sim(build_scene(True, n_roverlings, scout=self.design.scout(), gravity=self.body.gravity_m_s2), worlds, self.M, seed=seed, body=self.body)
         dev = self.dev = self.sim.tdev
@@ -110,6 +113,7 @@ class Mission:
         self.onboard = Onboard(self.sim, self.design.noise, gen, self.design.drift, self.design.lidar_m)
         self.onboard.reset(idx)
         B = self.M * n_roverlings
+        self.localizer = Localizer(B, self.onboard.dirs, self.onboard.mount[1], dev, self.sim.control_dt) if localize else None
         self.map = TwoLevelMap(B, worlds[0].size, dev)
         self.shield = SafetyShield((B,), self.onboard.dirs, self.onboard.mount[1], self.sim.control_dt, dev, gravity=self.body.gravity_m_s2)
         self.radio_rock = float(self.body.terrain.rf_rock_penetration_m)
@@ -268,6 +272,8 @@ class Mission:
             self._send_notes()
             return
         self.groups = (torch.arange(self.M, device=self.dev)[:, None] * n + groups[:, 1:]).reshape(-1)
+        if self.localizer is not None:
+            self.localizer.share(self.groups)
         self._send_notes()
         g = self.groups.tolist()
         # Gather then broadcast. Pairwise swaps alone leave the first
@@ -539,6 +545,8 @@ class Mission:
             mine = (e[:, None] * K + torch.arange(K, device=self.dev)).flatten()
             self.map.set_split(mine, (self.land[e] + (datum - LEVEL_SPLIT)[:, None, None]).repeat_interleave(K, 0))
             self.onboard.reset(e)  # roverlings localize against the rover as they are released
+            if self.localizer is not None:
+                self.localizer.reset(mine, pose[e, 1:].flatten(0, 1), yaw[e, 1:].flatten())
         drop = torch.where(self.phase == LOWER, -0.90 * (self.phase_t / 11).clamp(0, 1), torch.where(self.phase >= RELEASE, -0.90 * (1 - (self.phase_t / 4).clamp(0, 1)), 0.0))
         drop = torch.where(self.phase == EXPLORE, 0.0, drop)
         s.ctrl[:, self.bays] = drop[:, None]
@@ -547,10 +555,14 @@ class Mission:
         exploring = self.phase == EXPLORE
         self.explore_t += dt * exploring
 
-        f = frame.map(lambda t: t[:, 1:].flatten(0, 1))
-        if self.trace is not None:
-            self.trace.update(frame=f, pose=pose[:, 1:].flatten(0, 1).clone(), yaw=yaw[:, 1:].flatten().clone())
+        f = odometry = frame.map(lambda t: t[:, 1:].flatten(0, 1))
         on = exploring.repeat_interleave(K) & ~self.lost
+        if self.localizer is not None:
+            f = self.localizer(f, on & ~self.finished & ~rel.repeat_interleave(K))
+            both = lambda whole, part: torch.cat([whole[:, :1], part.unflatten(0, (M, K))], 1)
+            self.frame = SensorFrame(**{**frame.__dict__, "position": both(frame.position, f.position), "yaw": both(frame.yaw, f.yaw)})
+        if self.trace is not None:
+            self.trace.update(frame=f, odometry=odometry, pose=pose[:, 1:].flatten(0, 1).clone(), yaw=yaw[:, 1:].flatten().clone())
         # Roverlings leave one at a time so they do not collide beside the rover.
         away = on & (self.explore_t.repeat_interleave(K) > self.launch_t)
         touched = torch.zeros_like(away)
@@ -590,6 +602,9 @@ class Mission:
                     if self.policy_state is None:
                         self.policy_state = self.policy.init_state(len(x), self.dev)
                     action, self.policy_state = self.policy.step(x, self.policy_state)
+                    if getattr(self.policy, "brakes", False):
+                        self.brake = 1 - self.policy.let_through(self.policy_state)[:, 0]
+                        self.tip_risk = self.policy.tip_risk(self.policy_state)
                     self.policy_state[~away | self.finished] = 0
                 else:
                     action = self.policy(x)
@@ -599,7 +614,7 @@ class Mission:
             self.last_action = c / torch.tensor([MAX_V, MAX_W], device=self.dev)
             asked = c.clone()
             c, touched = self.shield(c, f)
-            self.sweeps += touched & self.driving
+            self.sweeps += self.shield.hindered & self.driving
             driving = self.driving
             # The queued scouts' wheels are stopped. Do not let a speed
             # ramp build up in the shield while the motor command is held.

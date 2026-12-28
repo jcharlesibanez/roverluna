@@ -449,6 +449,42 @@ def test_shield_descends_slowly_and_brakes_gently():
     assert top[0] == pytest.approx(0.5) and all(a > b for a, b in zip(top, top[1:])) and top[-1] >= 0.16
 
 
+def test_shield_does_not_brake_while_the_nose_falls():
+    s = SafetyShield((1,), beam_dirs(), MOUNT, 0.2)
+    s.speed[:] = 0.5
+    stop = torch.tensor([[0., 0.]])
+    falling = _tilted(-25, gyro=(0., 1., 0.))
+    held = [float(s(stop, falling)[0][0, 0]) for _ in range(5)]
+    assert held == pytest.approx([0.5] * 5)
+    assert float(s(stop, falling)[0][0, 0]) < 0.5, "it must be able to stop on a long slope"
+    for _ in range(8):
+        s(stop, _tilted(-25))
+    assert float(s.speed[0]) == pytest.approx(0, abs=0.01)
+    # Level ground makes it ready for the next drop, and so does a reset.
+    s(stop, _tilted())
+    assert s.dive == 0
+    s.speed[:] = 0.5
+    assert float(s(stop, falling)[0][0, 0]) == pytest.approx(0.5) and s.dive > 0
+    s.reset(torch.tensor([0]))
+    assert s.dive == 0
+    # A nose that comes up, or a steady slope, is no reason to keep going.
+    for f in (_tilted(-25, gyro=(0., -1., 0.)), _tilted(-25)):
+        assert float(_shield(f, (0., 0.), 0.5)[0][0]) < 0.5
+    # Backwards, the tail leads.
+    assert float(_shield(_tilted(25, gyro=(0., -1., 0.)), (0., 0.), -0.3)[0][0]) == pytest.approx(-0.3)
+
+
+def test_shield_survives_a_drop_that_is_too_low_to_be_a_ledge():
+    """Closed loop: full speed off a 22 cm edge. Braking on the way down used to flip it."""
+    r, _ = read(plane(step_at=26.5, step_h=-0.22))
+    s = SafetyShield((1,), beam_dirs(), MOUNT, r.period)
+    for _ in range(50):
+        r.send(*s(torch.tensor([[0.5, 0.0]]), r.read().map(lambda t: t[None]))[0][0].tolist())
+    p = r.sim.pose()[0][0, 0]
+    assert float(p[0]) > 27.0 and float(p[2]) < 0.1
+    assert float(r.read().gravity[2]) > 0.95, "still on its wheels"
+
+
 def test_shield_climbs_ramps_but_backs_down_from_walls():
     assert float(_shield(_tilted(20), (0.5, 0.), 0.4, 20)[-1][0]) >= 0.4, "the way home must stay open"
     assert float(_shield(_tilted(24), (0.5, 0.), 0.3, 20)[-1][0]) >= 0.15

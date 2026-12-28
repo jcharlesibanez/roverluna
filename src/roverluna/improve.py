@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import t as student_t
 
 from . import ppo
 from .hardware import export_onnx
@@ -17,10 +18,13 @@ from .env import FRONTIER_KINDS, NAV_CAVE_KINDS, available_terrain
 from .mapping import RES, ExplorerConfig
 from .mission import EXPLORE, Mission, mission_world, yaw_of
 from .movement import behavior, ratio
+from .practice import ROUTE
 
 TRAIN_BASE = 10_000
 MINE_BASE = 700_000
 GATE_BASE = 990_000  # Disjoint from evaluate.py (970_000) and benchmark.py (980_000)
+BANK = 96  # mined cases to practise on
+MAX_WORSE = {"tipped_pct": 5.0, "returned_pct": 10.0, "mobile_pct": 5.0}  # percentage points that a candidate may never lose
 SCENARIOS = (("cave", 0.55), ("deep-cave", 0.65), ("hub-cave", 0.60), ("lola-cave", 0.65))
 
 EXPLORER_BOUNDS = {
@@ -203,10 +207,16 @@ def _extract_hard_cases(mine_log, data, dt, terrain, seed, difficulty, size):
             return
         if np.hypot(gx - x, gy - y) < 0.6:
             gx, gy = x + 1.5 * np.cos(yaw), y + 1.5 * np.sin(yaw)
+        # Go on along the waypoints of the next 12 seconds, or the episode would end just before the place where it went wrong.
+        route, over = [(gx, gy)], np.flatnonzero(log[:, scout, 7] > 0.5)
+        end = min(idx + round(12.0 / dt), int(over[0]) if len(over) else T)
+        for now in log[idx + 1 : end, scout]:
+            if len(route) < ROUTE and now[5] > 0.5 and np.isfinite(now[3:5]).all() and np.hypot(*(now[3:5] - route[-1])) >= 0.8:
+                route.append((float(now[3]), float(now[4])))
         cases.append({
             "terrain": terrain, "seed": int(seed), "difficulty": float(difficulty),
             "x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 3),
-            "goal_x": round(gx, 3), "goal_y": round(gy, 3),
+            "goal_x": round(gx, 3), "goal_y": round(gy, 3), "route": [(round(a, 3), round(b, 3)) for a, b in route],
             "under": bool(row[8] > 0.5), "reason": reason, "size": size,
         })
 
@@ -241,6 +251,14 @@ def _extract_hard_cases(mine_log, data, dt, terrain, seed, difficulty, size):
     return cases
 
 
+def keep_cases(bank, size=BANK):
+    """The newest cases, with up to half of the room kept for tip-overs, because they are rare and matter most."""
+    tips = [i for i, case in enumerate(bank) if case["reason"] == "tipped"][-(size // 2):]
+    rest = [i for i in range(len(bank)) if i not in set(tips)]
+    room = size - len(tips)
+    return [bank[i] for i in sorted(tips + rest[max(len(rest) - room, 0):])]
+
+
 def summarize(rows):
     def avg(key):
         vals = [r[key] for r in rows if r.get(key) is not None]
@@ -265,46 +283,51 @@ def summarize(rows):
     }
 
 
+def at_least(deltas, confidence):
+    """The mean difference over paired worlds that this many worlds can vouch for, at a one-sided confidence."""
+    deltas = np.asarray(deltas, float)
+    spread = float(deltas.std(ddof=1)) if len(deltas) > 1 else 0.0
+    return float(deltas.mean() - student_t.ppf(confidence, max(len(deltas) - 1, 1)) * spread / np.sqrt(len(deltas)))
+
+
 def promote_gate(cand_rows, champ_rows, min_gain=0.25):
-    """Decide whether candidate strictly improves over champion without safety regressions."""
+    """Decide whether the candidate improves on the champion, with no loss of safety, by more than chance explains.
+
+    The same driver scores some 13 points apart on the same world from one run to the next, and one scout more on its side is
+    worth 0.8 % of tip-overs. So safety only counts as worse when that is unlikely to be luck (90 % sure), or when the loss is
+    too large to risk either way (MAX_WORSE). A gain must be 80 % sure. `summary["clear"]` tells whether more worlds could
+    still change the outcome.
+    """
     if not cand_rows or len(cand_rows) != len(champ_rows):
         raise ValueError("Promotion requires paired candidate and champion worlds")
     for candidate, champion in zip(cand_rows, champ_rows):
         if any(candidate.get(key) != champion.get(key) for key in ("terrain", "seed", "difficulty")):
             raise ValueError("Candidate and champion must run identical world seeds")
     cand_s, champ_s = summarize(cand_rows), summarize(champ_rows)
-    deltas = np.array([c["composite"] - b["composite"] for c, b in zip(cand_rows, champ_rows)], dtype=float)
-    mean_gain = float(deltas.mean()) if len(deltas) else 0.0
-    win_rate = float((deltas > 0).mean()) if len(deltas) else 0.0
-    safe_tip = (cand_s["tipped_pct"] or 0.0) <= (champ_s["tipped_pct"] or 0.0) + 0.5
-    safe_mob = (cand_s["mobile_pct"] or 0.0) >= (champ_s["mobile_pct"] or 0.0) - 1.0
+    paired = lambda key: np.array([(c.get(key) or 0.0) - (b.get(key) or 0.0) for c, b in zip(cand_rows, champ_rows)], float)
+    gain, enough = paired("composite"), len(cand_rows) >= 6  # with fewer worlds, only the averages can be judged
+    mean_gain, win_rate = float(gain.mean()), float((gain > 0).mean())
 
-    safe_return = (cand_s["returned_pct"] or 0.) >= (champ_s["returned_pct"] or 0.) - 2.
-    # Paired confidence check on larger suites to avoid promoting noise.
-    stat_ok = win_rate >= 0.5
-    if len(deltas) >= 6:
-        from scipy.stats import t as student_t
-        se = float(np.std(deltas, ddof=1) / np.sqrt(len(deltas))) if np.std(deltas, ddof=1) > 0 else 0.0
-        lower90 = mean_gain - float(student_t.ppf(0.95, len(deltas) - 1)) * se
-        stat_ok = (lower90 > 0.0) or (win_rate >= 0.6)
-
-    reasons = []
-    if not safe_tip:
-        reasons.append(f"tipped_pct regressed ({champ_s['tipped_pct']:.1f}% -> {cand_s['tipped_pct']:.1f}%)")
-    if not safe_mob:
-        reasons.append(f"mobile_pct regressed ({champ_s['mobile_pct']:.1f}% -> {cand_s['mobile_pct']:.1f}%)")
-    if not safe_return:
-        reasons.append(f"returned_pct regressed ({champ_s['returned_pct']:.1f}% -> {cand_s['returned_pct']:.1f}%)")
+    safe, lost_for_good, reasons = {}, False, []
+    for key, sign in (("tipped_pct", 1.0), ("mobile_pct", -1.0), ("returned_pct", -1.0)):
+        worse = sign * paired(key)
+        safe[key] = worse.mean() <= MAX_WORSE[key] and not (enough and at_least(worse, 0.90) > 0)
+        lost_for_good |= enough and at_least(worse, 0.99) > 0
+        if not safe[key]:
+            reasons.append(f"{key} regressed ({champ_s[key] or 0.0:.1f}% -> {cand_s[key] or 0.0:.1f}%)")
     if mean_gain <= min_gain:
         reasons.append(f"composite gain {mean_gain:+.2f} <= threshold {min_gain:.2f}")
-    if not stat_ok:
-        reasons.append(f"paired consistency too weak (win_rate={win_rate:.2f})")
+    sure = at_least(gain, 0.80) > 0 if enough else win_rate >= 0.5
+    if not sure:
+        reasons.append(f"gain may be chance (win_rate={win_rate:.2f})")
 
-    promoted = safe_tip and safe_mob and safe_return and (mean_gain > min_gain) and stat_ok
+    promoted = bool(all(safe.values()) and mean_gain > min_gain and sure)
+    hopeless = lost_for_good or (enough and -at_least(-gain, 0.80) <= min_gain)
+    clear = not enough or hopeless or (promoted and at_least(gain, 0.95) > 0)
     return promoted, {
-        "promoted": promoted,
-        "safe_tip": safe_tip, "safe_mob": safe_mob, "safe_return": safe_return,
-        "mean_gain": round(mean_gain, 3),
+        "promoted": promoted, "worlds": len(cand_rows), "clear": bool(clear),
+        "safe_tip": bool(safe["tipped_pct"]), "safe_mob": bool(safe["mobile_pct"]), "safe_return": bool(safe["returned_pct"]),
+        "mean_gain": round(mean_gain, 3), "gain_at_least": round(at_least(gain, 0.80), 3) if enough else None,
         "win_rate": round(win_rate, 3),
         "reasons": reasons or ["improved composite score with non-regressing safety"],
         "candidate": cand_s,
@@ -326,20 +349,23 @@ def _perturb_explorer(base: ExplorerConfig, rng: np.random.Generator, scale=0.22
 
 
 def tune_explorer(checkpoint, base_explorer, specs, seconds, seed=0, trials=4, size=96, body=None, workers=1):
-    """Search for improved multi-scout ExplorerConfig parameters on paired mining worlds, `workers` missions at a time."""
+    """Search for improved multi-scout ExplorerConfig parameters on paired mining worlds, `workers` missions at a time.
+
+    Settings only change when they win by more than chance, or the gate would judge a driver together with random settings.
+    """
     rng = np.random.default_rng(seed)
-    eval_specs = specs[: min(len(specs), 3)]
+    eval_specs = specs[: min(len(specs), 6)]
     best_cfg = base_explorer
     def score(config):
-        return float(np.mean([m["composite"] for m, _ in eval_missions(checkpoint, config, eval_specs, seconds, workers, size=size, body=body)]))
+        return np.array([m["composite"] for m, _ in eval_missions(checkpoint, config, eval_specs, seconds, workers, size=size, body=body)])
 
-    best_score = score(best_cfg)
+    best = score(best_cfg)
     for _ in range(trials):
         cand = _perturb_explorer(best_cfg, rng)
-        cand_score = score(cand)
-        if cand_score > best_score + 0.15:
-            best_cfg, best_score = cand, cand_score
-    return best_cfg, best_score
+        scores = score(cand)
+        if len(eval_specs) > 1 and at_least(scores - best, 0.80) > 0:
+            best_cfg, best = cand, scores
+    return best_cfg, float(best.mean())
 
 
 def _atomic_copy(src: Path, dst: Path):
@@ -384,7 +410,7 @@ def improve(
     minutes_per_gen=8.0,
     max_steps_per_gen=None,
     mine_worlds=6,
-    gate_worlds=9,
+    gate_worlds=32,
     mission_seconds=240,
     envs=None,
     maps=48,
@@ -406,6 +432,7 @@ def improve(
 
     `task` is what candidates train on: "frontier" with a few mapped environments, or "nav" with thousands of fast ones.
     With `residual`, candidates are the frozen navigation driver plus a GRU correction. `workers` missions run at a time.
+    The gate flies `gate_worlds` paired missions, and as many again when those leave the result unclear.
     """
     from .bodies import resolve_body
 
@@ -441,20 +468,24 @@ def improve(
         _atomic_json(champ_exp_path, champ_explorer.to_dict())
         export_onnx(ppo.load(champ_pt, "cpu"), champ_onnx)
 
-    gate_specs = world_specs(GATE_BASE, gate_worlds)
-    def evaluate_gate(checkpoint, explorer, destination):
-        rows = [None] * len(gate_specs)
+    gate_specs = world_specs(GATE_BASE, 2 * gate_worlds)
+
+    def evaluate_gate(checkpoint, explorer, destination, rows, count):
+        """Fly the gate missions after those already in `rows`, up to `count` in all."""
+        rows, todo = rows + [None] * (count - len(rows)), gate_specs[len(rows) : count]
 
         def done(i, result):
-            rows[i] = result
+            rows[count - len(todo) + i] = result
             _atomic_json(destination, [row for row in rows if row])
             print(f"{result['terrain']} seed {result['seed']}  {result['delivered_cave_m2']:.1f} m² delivered  "
                   f"{result['returned_pct']:.0f}% returned  score {result['composite']:.2f}", flush=True)
 
-        eval_missions(checkpoint, explorer, gate_specs, mission_seconds, workers, done, size=world_size, body=b)
+        if todo:
+            eval_missions(checkpoint, explorer, todo, mission_seconds, workers, done, size=world_size, body=b)
         return rows
 
-    champ_gate_rows = evaluate_gate(champ_pt, champ_explorer, out / "baseline.json")
+    champ_rows_path = out / "baseline.json"
+    champ_gate_rows = evaluate_gate(champ_pt, champ_explorer, champ_rows_path, [], gate_worlds)
     print("Champion gate baseline:", json.dumps(summarize(champ_gate_rows)), flush=True)
 
     train_from = candidate_init or champ_pt
@@ -472,7 +503,7 @@ def improve(
             fresh_cases.extend(cases)
             mining.append(metrics)
         _atomic_json(gen_dir / "mining.json", mining)
-        hard_bank = (hard_bank + fresh_cases)[-96:]
+        hard_bank = keep_cases(hard_bank + fresh_cases)
         _atomic_json(gen_dir / "mined_cases.json", fresh_cases)
         _atomic_json(bank_path, hard_bank)
         print(f"Mined {len(fresh_cases)} new hard cases (bank={len(hard_bank)})", flush=True)
@@ -500,7 +531,8 @@ def improve(
             shield_penalty=0.08,
             energy_stress=energy_stress,
             hard_bank=[case for case in hard_bank if case.get("size", world_size) == world_size],
-            hard_share=0.35 if hard_bank else 0.0,
+            hard_share=(0.25 if nav else 0.35) if hard_bank else 0.0,
+            practice_share=0.25 if nav else 0.0,
             body=b,
         )
         torch.cuda.empty_cache()  # the missions run in other processes
@@ -517,9 +549,17 @@ def improve(
         _atomic_json(gen_dir / "explorer.json", cand_explorer.to_dict())
 
         # 4. Evaluate on strictly held-out paired promotion gate.
-        cand_gate_rows = evaluate_gate(cand_pt, cand_explorer, gen_dir / "candidate.json")
-        promoted, gate_summary = promote_gate(cand_gate_rows, champ_gate_rows, min_gain=min_gain)
-        _atomic_json(gen_dir / "gate.json", {"summary": gate_summary, "candidate_rows": cand_gate_rows, "champion_rows": champ_gate_rows})
+        count, cand_gate_rows = gate_worlds, []
+        while True:
+            cand_gate_rows = evaluate_gate(cand_pt, cand_explorer, gen_dir / "candidate.json", cand_gate_rows, count)
+            champ_gate_rows = evaluate_gate(champ_pt, champ_explorer, champ_rows_path, champ_gate_rows, count)
+            judged = champ_gate_rows[:count]
+            promoted, gate_summary = promote_gate(cand_gate_rows, judged, min_gain=min_gain)
+            if gate_summary["clear"] or count == len(gate_specs):
+                break
+            print(f"Too close to call after {count} worlds, so {len(gate_specs) - count} more", flush=True)
+            count = len(gate_specs)
+        _atomic_json(gen_dir / "gate.json", {"summary": gate_summary, "candidate_rows": cand_gate_rows, "champion_rows": judged})
 
         entry = {
             "generation": gen,
@@ -541,7 +581,7 @@ def improve(
             _atomic_json(champ_exp_path, cand_explorer.to_dict())
             export_onnx(ppo.load(champ_pt, "cpu"), champ_onnx)
             champ_explorer = cand_explorer
-            champ_gate_rows = cand_gate_rows
+            champ_gate_rows, champ_rows_path = cand_gate_rows, gen_dir / "candidate.json"
             if publish:
                 pub = Path(publish_dir) if publish_dir else Path(__file__).resolve().parents[2] / "policies"
                 _atomic_copy(champ_pt, pub / "nav.pt")

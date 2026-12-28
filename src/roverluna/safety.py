@@ -7,6 +7,7 @@ It uses only onboard sensors, works on batches, and can always override the driv
   * turn toward open ground when it has been holding the roverling still, so it never causes a deadlock
   * keep a tilted or bouncing roverling from tipping: less speed, gentler braking, slower turns, and backing off a
     slope so steep that it is rearing up
+  * never brake while the leading end is falling off an edge
 
 Slowing down early matters more here than on Earth. In lunar gravity, a roverling at 0.5 m/s carries enough
 energy to flip itself over a rock, and braking hard on the way down a slope makes that worse: 1.25 m/s^2 is most
@@ -16,6 +17,10 @@ that slowed every tilted roverling was removed: in tests it caused more tip-over
 
 Traced tip-overs in caves mostly went over backwards: nose up at 30 degrees or more against a pit wall, often
 while turning. Nothing useful lies up such a wall, so the layer backs the roverling down before it goes over.
+
+Traced tip-overs beside the rover went over forwards: off a drop of 20 to 25 cm, too low to count as a ledge, with
+this layer braking as the nose fell. The same drop is harmless at a steady speed, so the wheels keep turning until the
+rear ones are down too. That lasts DIVE_TIME at most, because a roverling on a long slope must still be able to stop.
 """
 
 from __future__ import annotations
@@ -33,6 +38,10 @@ ROCK_RISE, ROCK_SPEED = 0.11, 0.32  # m between scan rings, and m/s when touchin
 MAX_ACCEL, MAX_BRAKE = 0.3, 1.25  # m/s^2
 REAR_SLOW, REAR_BACK = 0.44, 0.54  # sine of the climb where forward speed starts to fade, and where to back down
 
+DIVE_GRADE, DIVE_RATE = 0.12, 0.35  # sine of the descent and rad/s: beyond both, the leading end is falling
+DIVE_OVER, DIVE_TIME = 0.30, 1.0  # sine of the descent that still counts as falling, and s without braking
+DIVE_TURN = 0.4  # rad/s
+
 
 class SafetyShield:
     terrain_risk = False
@@ -46,13 +55,14 @@ class SafetyShield:
         self.stuck_time, self.backoff, self.held, self.escape = z(), z(), z(), z()
         self.anchor = z(2)
         self.speed = z()  # last speed sent
+        self.dive = z()  # s since the leading end began to fall
         self.interventions = z()
         self.blocked, self.ledge_detected = z().bool(), z().bool()
         self.hindered = z().bool()  # the ground, and not only the limit on acceleration, changed the last command
         self.turn = torch.ones(*shape, device=device)
 
     def reset(self, idx):
-        for t in (self.stuck_time, self.backoff, self.held, self.escape, self.speed, self.interventions,
+        for t in (self.stuck_time, self.backoff, self.held, self.escape, self.speed, self.dive, self.interventions,
                   self.blocked, self.ledge_detected, self.hindered):
             t[idx] = 0
         self.anchor[idx] = 1e6
@@ -166,10 +176,23 @@ class SafetyShield:
         lo = torch.where(ahead, self.speed - down_step, self.speed - up_step)
         hi = torch.where(ahead, self.speed + up_step, self.speed + down_step)
         safe_v = torch.minimum(torch.maximum(safe_v, lo), hi)
+        diving = self._diving(up, frame.gyro)
+        way = torch.where(ahead, 1.0, -1.0)
+        safe_v = torch.where(diving, way * torch.maximum(safe_v * way, self.speed.abs()), safe_v)
+        safe_w = torch.where(diving, safe_w.clamp(-DIVE_TURN, DIVE_TURN), safe_w)
         self.speed = safe_v
-        changed = turning | ((safe_v - v).abs() > 0.02) | backing | rearing | damped
+        changed = turning | ((safe_v - v).abs() > 0.02) | backing | rearing | damped | diving
         self.interventions = self.interventions + changed
         return torch.stack([safe_v, safe_w], -1), changed
+
+    def _diving(self, up, gyro):
+        """Where braking now would tip the roverling over its leading wheels. Call once per step."""
+        way = torch.where(self.speed < 0, -1.0, 1.0)
+        grade, rate = -up[..., 0] * way, gyro[..., 1] * way
+        falling = (grade > DIVE_GRADE) & (rate > DIVE_RATE) & (self.speed.abs() > 0.05)
+        # The clock starts with the fall and only level ground resets it, so jolts on a long slope do not start it again.
+        self.dive = torch.where(grade <= DIVE_GRADE, 0.0, self.dive + self.dt * (falling | (self.dive > 0)))
+        return (falling | (self.dive > 0) & (grade > DIVE_OVER)) & (self.dive <= DIVE_TIME + 1e-3) & (self.speed.abs() > 0.05)
 
 
 def must_return(soc, distance_home, capacity_wh, drive_w=24.0, speed=0.2, reserve=0.12, cold=1.0, route_factor=1.3):

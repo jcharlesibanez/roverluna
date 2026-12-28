@@ -93,6 +93,83 @@ def test_promote_gate_blocks_safety_regression_and_accepts_clean_gain():
         promote_gate([dict(better[0], seed=1)], [dict(champ[0], seed=2)])
 
 
+def gate_rows(scores, tipped=0.0, returned=80.0):
+    """One row per world, with everything else alike."""
+    tipped, returned = np.broadcast_to(tipped, len(scores)), np.broadcast_to(returned, len(scores))
+    return [dict(terrain="cave", seed=i, difficulty=0.5, composite=float(c), tipped_pct=float(t), returned_pct=float(r), mobile_pct=100.0 - float(t))
+            for i, (c, t, r) in enumerate(zip(scores, tipped, returned))]
+
+
+def test_the_gate_tells_luck_from_a_loss_of_safety():
+    rng = np.random.default_rng(3)
+    base, noise = 25 + rng.normal(0, 8, 32), rng.normal(0, 6, 32)
+    noise -= noise.mean()
+    one_more, clearly_more = np.zeros(32), np.zeros(32)
+    one_more[4], clearly_more[:5] = 25.0, 25.0
+    champion, better = gate_rows(base), base + noise + 5
+    assert promote_gate(gate_rows(better), champion)[0]
+    ok, summary = promote_gate(gate_rows(better, tipped=one_more), champion)
+    assert ok, "a single scout on its side in 128 can happen to anyone"
+    ok, summary = promote_gate(gate_rows(better, tipped=clearly_more), champion)
+    assert not ok and not summary["safe_tip"] and "tipped_pct" in summary["reasons"][0]
+    assert not promote_gate(gate_rows(better, returned=69.0), champion)[0]
+
+
+def test_the_gate_knows_when_more_worlds_would_help():
+    rng = np.random.default_rng(3)
+    base, noise = 25 + rng.normal(0, 8, 32), rng.normal(0, 10, 32)
+    noise = 10 * (noise - noise.mean()) / noise.std(ddof=1)  # so that the average is known to 1.8 points
+    champion = gate_rows(base)
+    for gain, promoted, clear in ((8.0, True, True), (2.2, True, False), (1.0, False, False), (-4.0, False, True)):
+        ok, summary = promote_gate(gate_rows(base + noise + gain), champion)
+        assert (ok, summary["clear"]) == (promoted, clear), gain
+        assert summary["worlds"] == 32 and summary["mean_gain"] == pytest.approx(gain, abs=1e-3)
+
+
+@pytest.mark.parametrize("edge,flown", ((8.0, 6), (1.2, 12)))
+def test_unclear_results_fly_twice_the_worlds(tmp_path, monkeypatch, edge, flown):
+    from roverluna import improve as module
+
+    save(Policy(), tmp_path / "start.pt")
+    missions = []
+
+    def eval_missions(checkpoint, explorer, specs, seconds, workers=1, done=None, **options):
+        rows = []
+        for i, (terrain, seed, difficulty) in enumerate(specs):
+            champion = "champion" in str(checkpoint)
+            wobble = 4.0 * (-1) ** seed
+            row = dict(gate_rows([20.0 if champion else 20.0 + edge + wobble])[0], terrain=terrain, seed=seed, difficulty=difficulty,
+                       delivered_cave_m2=10.0, unproductive_pct=0.0, shield_share=0.1, wh_per_m2=0.001)
+            rows.append((row, []))
+            missions.append((champion, seed))
+            if done:
+                done(i, row)
+        return rows
+
+    monkeypatch.setattr(module, "eval_missions", eval_missions)
+    monkeypatch.setattr(module.ppo, "train", lambda out, **options: save(Policy(), out / "policy.pt"))
+    ledger = improve(out=tmp_path / "run", init=tmp_path / "start.pt", generations=1, mine_worlds=1, gate_worlds=6, tune_explorer_trials=0, recurrent=False, task="nav")
+    gate = [seed for champion, seed in missions if not champion]
+    assert gate == list(range(module.GATE_BASE, module.GATE_BASE + flown)), "no world is flown twice"
+    report = json.loads((tmp_path / "run/gen-000/gate.json").read_text())
+    assert len(report["candidate_rows"]) == len(report["champion_rows"]) == flown == ledger[0]["gate"]["worlds"]
+    assert len(json.loads((tmp_path / "run/baseline.json").read_text())) == flown
+
+
+def test_explorer_settings_only_change_for_more_than_luck(monkeypatch):
+    from roverluna import improve as module
+
+    published = module.ExplorerConfig.published()
+    gains = {"lucky": [9, -7, 8, -6, 5, -4], "better": [5, 6, 4, 7, 5, 6]}
+
+    def tuned(kind):
+        monkeypatch.setattr(module, "eval_missions", lambda ck, cfg, specs, *a, **k: [
+            (dict(composite=20.0 + (0 if cfg is published else gains[kind][i])), []) for i in range(len(specs))])
+        return module.tune_explorer("x.pt", published, module.world_specs(0, 8), 10, trials=1)[0]
+
+    assert tuned("lucky") is published and tuned("better") is not published
+
+
 def test_staying_out_of_the_cave_or_tipping_over_never_pays():
     def run(cave, surface, returned, tipped=0.0, terrain="hub-cave"):
         return composite_score(dict(terrain=terrain, delivered_cave_m2=cave, delivered_total_m2=cave + surface, returned_pct=returned, tipped_pct=tipped))

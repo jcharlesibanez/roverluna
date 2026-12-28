@@ -145,7 +145,7 @@ def train(a):
         a.out, a.terrain, a.task, a.minutes, a.envs, a.maps, a.seed, a.init,
         start_level=a.level, shielded=a.shielded, recurrent=a.recurrent, imitate_updates=a.imitate_updates,
         waypoint_mix=a.waypoint_mix, shield_penalty=a.shield_penalty, energy_stress=a.energy_stress,
-        body=body, world_size=a.world_size, residual=a.residual, max_steps=a.steps, lr=a.lr, batches=a.batches,
+        body=body, world_size=a.world_size, residual=a.residual, max_steps=a.steps, lr=a.lr, batches=a.batches, practice_share=a.practice, tip_penalty=a.tip_penalty,
     )
     print(f"Saved {a.out}/policy.pt")
 
@@ -481,12 +481,14 @@ def build_parser():
     s.add_argument("--level", type=float, default=0.25, help="starting difficulty, 0 to 1")
     s.add_argument("--shielded", type=float, default=None, help="share of roverlings that train with the safety layer on")
     s.add_argument("--recurrent", action="store_true", default=None, help="use a recurrent GRU policy for temporal memory")
-    s.add_argument("--residual", action="store_true", help="keep the --init navigation policy frozen and train a GRU that corrects it (needs --task nav)")
+    s.add_argument("--residual", action="store_true", help="keep the --init navigation policy frozen and train a GRU that corrects it, brakes and foresees tip-overs (needs --task nav)")
     s.add_argument("--steps", type=int, help="stop after this many environment steps, not after --minutes")
     s.add_argument("--lr", type=float, default=5e-4, help="learning rate")
     s.add_argument("--batches", type=int, default=6, help="minibatches per epoch")
     s.add_argument("--waypoint-mix", type=float, default=0.0, help="share of envs using moving lookahead carrots with persistent drift")
     s.add_argument("--shield-penalty", type=float, default=None, help="reward penalty for triggering safety shield overrides")
+    s.add_argument("--tip-penalty", type=float, default=None, help="reward lost by tipping over (default 60 with --residual, 14 for frontier, 12 otherwise)")
+    s.add_argument("--practice", type=float, default=None, help="share of roverlings that start beside the rover, on ramps and at drops (needs --task nav; default 0.25 with --residual)")
     s.add_argument("--energy-stress", action="store_true", help="randomize cold temperatures and lower SoC with stronger energy shaping")
     s.add_argument("--out", default="runs/nav")
     s = cmd("improve", improve, "Continuously mine failures, fine-tune, tune exploration, and promote better drivers.")
@@ -496,7 +498,7 @@ def build_parser():
     s.add_argument("--generations", type=int, default=5, help="number of improvement generations to run")
     s.add_argument("--minutes-per-gen", type=float, default=8.0, help="PPO fine-tuning minutes per generation")
     s.add_argument("--mine-worlds", type=int, default=6, help="missions run per generation to mine failure cases")
-    s.add_argument("--gate-worlds", type=int, default=9, help="held-out paired worlds used for promotion gating")
+    s.add_argument("--gate-worlds", type=int, default=32, help="held-out paired worlds used for promotion gating, doubled when the result is unclear")
     s.add_argument("--mission-seconds", type=int, default=240, help="duration of each mining and gating mission")
     s.add_argument("--world-size", type=int, default=96, help="mission and training map size in metres")
     s.add_argument("--candidate-init", help="fine-tune this new base policy against the existing champion")
@@ -511,7 +513,7 @@ def build_parser():
     s.add_argument("--skip-explorer", action="store_true", help="skip tuning multi-scout exploration parameters")
     s.add_argument("--explorer-trials", type=int, default=4, help="explorer parameter perturbations tested per generation")
     s.add_argument("--energy-stress", action="store_true", help="enable cold-pack and low-SoC energy stress during fine-tuning")
-    s.add_argument("--min-gain", type=float, default=0.25, help="minimum paired composite score gain required to promote")
+    s.add_argument("--min-gain", type=float, default=0.25, help="minimum paired composite score gain required to promote, and it must also be more than chance")
     s.add_argument("--publish", action="store_true", help="install nav.pt, nav.onnx and explorer.json under policies/ on promotion")
     s = cmd("benchmark", benchmark, "Compare driving policies on paired exploration missions.")
     s.add_argument("--replay", help="write an interactive HTML replay beside a trial .npz")
